@@ -125,6 +125,62 @@ private actor BlockingRenewalTokenFixture: ICloudRenewalTokenProvider {
     }
 }
 
+
+private final class RenewalHTTPProtocol: URLProtocol, @unchecked Sendable {
+    private final class Fixture: @unchecked Sendable {
+        private let lock = NSLock()
+        private var response: (Int, String, Data)?
+        private var capturedRequests: [URLRequest] = []
+
+        func prepare(status: Int, mime: String, data: Data) {
+            lock.lock()
+            response = (status, mime, data)
+            lock.unlock()
+        }
+
+        func take(_ request: URLRequest) -> (Int, String, Data)? {
+            lock.lock()
+            defer { lock.unlock() }
+            capturedRequests.append(request)
+            let result = response
+            response = nil
+            return result
+        }
+
+        func requests() -> [URLRequest] {
+            lock.lock()
+            defer { lock.unlock() }
+            return capturedRequests
+        }
+    }
+
+    private static let fixture = Fixture()
+
+    static func prepare(status: Int, mime: String, data: Data) {
+        fixture.prepare(status: status, mime: mime, data: data)
+    }
+
+    static var requests: [URLRequest] { fixture.requests() }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let (status, mime, data) = Self.fixture.take(request),
+              let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
+                                             headerFields: ["Content-Type": mime]) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 @Suite("Private iCloud device renewal")
 struct ICloudDeviceRenewalTests {
     private let now = Date(timeIntervalSince1970: 1_798_000_000)
@@ -145,23 +201,27 @@ struct ICloudDeviceRenewalTests {
         String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
     }
 
-    private func start(deviceID: String? = nil, expiresAt: Date? = nil) throws -> RenewalTransportFixture.Step {
+    private func start(deviceID: String? = nil, expiresAt: Date? = nil, serverNow: Date? = nil) throws -> RenewalTransportFixture.Step {
         .init(.enrollStart, try json([
             "deviceId": deviceID ?? device, "challenge": enrollChallenge,
-            "expiresAt": timestamp(expiresAt ?? now.addingTimeInterval(120)), "apiToken": apiIdentifier
+            "expiresAt": timestamp(expiresAt ?? (serverNow ?? now).addingTimeInterval(120)),
+            "serverNow": timestamp(serverNow ?? now), "apiToken": apiIdentifier
         ]))
     }
 
-    private func finish() throws -> RenewalTransportFixture.Step {
-        .init(.enrollFinish, try json(["deviceId": device, "renewedAt": timestamp(now)]))
+    private func finish(renewedAt: Date? = nil) throws -> RenewalTransportFixture.Step {
+        .init(.enrollFinish, try json(["deviceId": device, "renewedAt": timestamp(renewedAt ?? now)]))
     }
 
-    private func challenge(_ value: String = "v1.fixture.challenge", expiresAt: Date? = nil) throws -> RenewalTransportFixture.Step {
-        .init(.challenge, try json(["challenge": value, "expiresAt": timestamp(expiresAt ?? now.addingTimeInterval(120))]))
+    private func challenge(_ value: String = "v1.fixture.challenge", expiresAt: Date? = nil,
+                           serverNow: Date? = nil) throws -> RenewalTransportFixture.Step {
+        .init(.challenge, try json(["challenge": value,
+                                    "expiresAt": timestamp(expiresAt ?? (serverNow ?? now).addingTimeInterval(120)),
+                                    "serverNow": timestamp(serverNow ?? now)]))
     }
 
-    private func renewed() throws -> RenewalTransportFixture.Step {
-        .init(.renew, try json(["renewedAt": timestamp(now)]))
+    private func renewed(at date: Date? = nil) throws -> RenewalTransportFixture.Step {
+        .init(.renew, try json(["renewedAt": timestamp(date ?? now)]))
     }
 
     private func stored(state: ICloudRenewalState = .enrolled) -> ICloudRenewalEnrollment {
@@ -216,7 +276,7 @@ struct ICloudDeviceRenewalTests {
         }
         #expect(await transport.calls.isEmpty)
 
-        let enrolled = try await client.enroll(ticket: ticket, name: " Work Mac ", confirmed: true)
+        let enrolled = try await client.enroll(ticket: "  " + ticket.uppercased() + "\n", name: " Work Mac ", confirmed: true)
         #expect(enrolled.state == .enrolled)
         #expect(enrolled.deviceID == device)
         #expect(enrolled.lastRenewedAt == now)
@@ -236,6 +296,7 @@ struct ICloudDeviceRenewalTests {
         let startBody = try object(calls[0])
         #expect(Set(startBody.keys) == ["ticket", "publicKey", "name"])
         #expect(startBody["name"] as? String == "Work Mac")
+        #expect(startBody["ticket"] as? String == ticket)
         let encodedKey = try #require(startBody["publicKey"] as? String)
         #expect(encodedKey.count == 87)
         let rawPublicKey = try base64URLDecode(encodedKey)
@@ -457,6 +518,25 @@ struct ICloudDeviceRenewalTests {
         }
     }
 
+    @Test("Clock skew does not discard a successful server enrollment or renewal receipt", arguments: [-3600.0, 3600.0])
+    func clockSkew(_ offset: TimeInterval) async throws {
+        let server = now.addingTimeInterval(offset)
+        let transport = RenewalTransportFixture([
+            try start(serverNow: server), try finish(renewedAt: server),
+            try challenge(serverNow: server), try renewed(at: server)
+        ])
+        let tokens = RenewalTokenFixture(["fixture-enrollment", "fixture-renewal"])
+        let store = RenewalStoreFixture()
+        let client = client(transport, tokens, RenewalIdentityFixture(), store)
+        let enrolled = try await client.enroll(ticket: ticket, name: "Mac", confirmed: true)
+        #expect(enrolled.state == .enrolled)
+        #expect(enrolled.lastRenewedAt == now)
+        let renewed = try await client.renew()
+        #expect(renewed.state == .enrolled)
+        #expect(renewed.lastRenewedAt == now)
+        #expect(await store.load()?.state == .enrolled)
+    }
+
     @Test("Expired or malformed challenges fail before fetching an Apple token")
     func invalidChallenge() async throws {
         let transport = RenewalTransportFixture([
@@ -504,6 +584,32 @@ struct ICloudDeviceRenewalTests {
         #expect(await tokens.apiIdentifiers.isEmpty)
     }
 
+    @Test("The actual HTTP transport bounds responses, requires JSON success and classifies edge outages")
+    func httpTransport() async throws {
+        let transport = ICloudRenewalHTTPTransport(product: .anchor, protocolClasses: [RenewalHTTPProtocol.self])
+        let body = Data("{\"fixture\":true}".utf8)
+        RenewalHTTPProtocol.prepare(status: 200, mime: "application/json", data: body)
+        #expect(try await transport.post(.renew, body: body) == body)
+        let request = try #require(RenewalHTTPProtocol.requests.last)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.absoluteString == "https://anchor-icloud-mcp.sarthakagrawal927.workers.dev/icloud/device/renew")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        #expect(request.value(forHTTPHeaderField: "Cookie") == nil)
+
+        RenewalHTTPProtocol.prepare(status: 503, mime: "text/html", data: Data("fixture outage".utf8))
+        await #expect(throws: ICloudRenewalError.serviceUnavailable) { try await transport.post(.renew, body: body) }
+        RenewalHTTPProtocol.prepare(status: 429, mime: "text/plain", data: Data("fixture throttle".utf8))
+        await #expect(throws: ICloudRenewalError.busy) { try await transport.post(.renew, body: body) }
+        RenewalHTTPProtocol.prepare(status: 403, mime: "application/json",
+                                    data: Data("{\"error\":{\"code\":\"invalid_device\"}}".utf8))
+        await #expect(throws: ICloudRenewalError.deviceNotAuthorized) { try await transport.post(.challenge, body: body) }
+        RenewalHTTPProtocol.prepare(status: 200, mime: "text/html", data: body)
+        await #expect(throws: ICloudRenewalError.invalidResponse) { try await transport.post(.renew, body: body) }
+        RenewalHTTPProtocol.prepare(status: 200, mime: "application/json", data: Data(repeating: 0x20, count: 32_769))
+        await #expect(throws: ICloudRenewalError.invalidResponse) { try await transport.post(.renew, body: body) }
+    }
+
     @Test("Canonical product origins, signature bytes and error codes are fixed")
     func wireContract() throws {
         let anchor = try ICloudRenewalHTTPTransport.endpointURL(product: .anchor, endpoint: .renew)
@@ -520,6 +626,8 @@ struct ICloudDeviceRenewalTests {
         #expect(ICloudRenewalHTTPTransport.serverError(rawError, status: 403) == .deviceNotAuthorized)
         #expect(ICloudRenewalHTTPTransport.serverError(rawError, status: 500) != .deviceNotAuthorized)
         #expect(!ICloudRenewalHTTPTransport.serverError(rawError, status: 403).localizedDescription.contains("secret-fixture"))
+        #expect(ICloudRenewalHTTPTransport.serverError(Data("unavailable".utf8), status: 503) == .serviceUnavailable)
+        #expect(ICloudRenewalHTTPTransport.serverError(Data("throttled".utf8), status: 429) == .busy)
     }
 }
 #endif

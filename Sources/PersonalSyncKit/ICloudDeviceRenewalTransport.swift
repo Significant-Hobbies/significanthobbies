@@ -18,7 +18,7 @@ final class ICloudRenewalHTTPTransport: ICloudRenewalTransport {
     private let product: ICloudRenewalProduct
     private let session: URLSession
 
-    init(product: ICloudRenewalProduct) {
+    init(product: ICloudRenewalProduct, protocolClasses: [AnyClass]? = nil) {
         self.product = product
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
@@ -28,6 +28,7 @@ final class ICloudRenewalHTTPTransport: ICloudRenewalTransport {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 45
+        if let protocolClasses { configuration.protocolClasses = protocolClasses }
         session = URLSession(configuration: configuration, delegate: ICloudRenewalNoRedirect(), delegateQueue: nil)
     }
 
@@ -57,20 +58,26 @@ final class ICloudRenewalHTTPTransport: ICloudRenewalTransport {
         do {
             let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse, http.url == url,
-                  !(300...399).contains(http.statusCode),
-                  http.mimeType?.lowercased() == "application/json" else { throw ICloudRenewalError.invalidResponse }
+                  !(300...399).contains(http.statusCode) else { throw ICloudRenewalError.invalidResponse }
+            let successful = (200...299).contains(http.statusCode)
+            guard http.mimeType?.lowercased() == "application/json" else {
+                throw successful ? ICloudRenewalError.invalidResponse : Self.serverError(Data(), status: http.statusCode)
+            }
             var data = Data()
             for try await byte in bytes {
                 guard data.count < 32_768 else { throw ICloudRenewalError.invalidResponse }
                 data.append(byte)
             }
-            guard (200...299).contains(http.statusCode) else {
+            guard successful else {
                 throw Self.serverError(data, status: http.statusCode)
             }
             return data
         } catch let error as ICloudRenewalError { throw error }
         catch is CancellationError { throw ICloudRenewalError.cancelled }
-        catch { throw ICloudRenewalError.networkUnavailable }
+        catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw ICloudRenewalError.cancelled }
+            throw ICloudRenewalError.networkUnavailable
+        }
     }
 
     static func serverError(_ data: Data, status: Int) -> ICloudRenewalError {
@@ -79,7 +86,8 @@ final class ICloudRenewalHTTPTransport: ICloudRenewalTransport {
             let error: Failure
         }
         guard let code = try? JSONDecoder().decode(Envelope.self, from: data).error.code else {
-            return status >= 500 ? .serviceUnavailable : .invalidResponse
+            if status == 429 { return .busy }
+            return status >= 500 || status == 404 ? .serviceUnavailable : .invalidResponse
         }
         // Never propagate a raw server message, request body, or underlying
         // URLSession error that could contain credentials.

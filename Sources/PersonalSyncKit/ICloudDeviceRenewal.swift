@@ -74,7 +74,7 @@ public enum ICloudRenewalError: LocalizedError, Equatable, Sendable {
         case .pendingEnrollment: "Recover or revoke the pending enrollment before starting a new one."
         case .revocationPending: "Finish revoking this device before enrolling again."
         case .secureStorageUnavailable: "The device's secure connection storage is unavailable."
-        case .secureIdentityUnavailable: "This device's signing identity is unavailable."
+        case .secureIdentityUnavailable: "This device's signing identity is unavailable. Revoke this device from the connected assistant, then retry local revocation."
         case .appleAccountUnavailable: "Sign in to iCloud on this device and try again."
         case .appleAuthorizationRequired: "Apple could not renew the iCloud authorization. Try again while signed in."
         case .accountMismatch: "Use the Apple Account associated with this connected journal."
@@ -209,6 +209,7 @@ public actor ICloudDeviceRenewalClient {
 
     public func enroll(ticket: String, name: String, confirmed: Bool) async throws -> ICloudRenewalStatus {
         guard confirmed else { throw ICloudRenewalError.confirmationRequired }
+        let ticket = ticket.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard ICloudRenewalWire.isHexID(ticket) else { throw ICloudRenewalError.invalidTicket }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty, trimmedName.utf16.count <= 80,
@@ -240,7 +241,7 @@ public actor ICloudDeviceRenewalClient {
             ))
             guard ICloudRenewalWire.isHexID(started.deviceId), ICloudRenewalWire.isHexID(started.challenge),
                   ICloudRenewalWire.validAPIIdentifier(started.apiToken) else { throw ICloudRenewalError.invalidResponse }
-            try requireUnexpired(started.expiresAt, maximumFutureSeconds: 720)
+            let window = try challengeWindow(expiresAt: started.expiresAt, serverNow: started.serverNow, maximumLifetime: 600)
             if let existing, existing.deviceID != started.deviceId || existing.apiToken != started.apiToken {
                 // An unknown finish result may already be an active device.
                 // Do not replace it with a different enrollment.
@@ -249,14 +250,14 @@ public actor ICloudDeviceRenewalClient {
 
             var pending = ICloudRenewalEnrollment(deviceID: started.deviceId, apiToken: started.apiToken,
                                                   ownerFingerprint: ownerFingerprint, state: .pendingEnrollment, lastRenewedAt: nil,
-                                                  pendingExpiresAt: started.expiresAt)
+                                                  pendingExpiresAt: window.localExpiry)
             // Store the key-bound metadata before submitting finish. A lost
             // acknowledgement can be recovered by a fresh signed renewal.
             try await store.save(pending)
-            let token = try await freshToken(enrollment: pending, expiresAt: started.expiresAt)
+            let token = try await freshToken(enrollment: pending, window: window)
             let signature = try await signed(purpose: "enroll", deviceID: pending.deviceID,
                                              challenge: started.challenge, webToken: token)
-            try requireUnexpired(started.expiresAt)
+            try window.requireUnexpired()
             let finished: EnrollmentFinished = try await request(.enrollFinish, EnrollmentFinish(
                 ticket: ticket, deviceId: pending.deviceID, challenge: started.challenge,
                 webToken: token, signature: signature
@@ -264,7 +265,7 @@ public actor ICloudDeviceRenewalClient {
             guard finished.deviceId == pending.deviceID else { throw ICloudRenewalError.invalidResponse }
             pending.state = .enrolled
             pending.pendingExpiresAt = nil
-            pending.lastRenewedAt = try renewalDate(finished.renewedAt)
+            pending.lastRenewedAt = renewalDate(finished.renewedAt)
             try await store.save(pending)
             return pending.status
         }
@@ -301,7 +302,7 @@ public actor ICloudDeviceRenewalClient {
             guard var enrolled = try await storedEnrollment() else { return .notEnrolled }
             enrolled.state = .revocationPending
             try await store.save(enrolled)
-            let challenge: Challenge
+            let challenge: ValidatedChallenge
             do {
                 challenge = try await fetchChallenge(deviceID: enrolled.deviceID, purpose: "revoke")
             } catch ICloudRenewalError.deviceNotAuthorized {
@@ -313,7 +314,7 @@ public actor ICloudDeviceRenewalClient {
             }
             let signature = try await signed(purpose: "revoke", deviceID: enrolled.deviceID,
                                              challenge: challenge.challenge, webToken: "")
-            try requireUnexpired(challenge.expiresAt)
+            try challenge.window.requireUnexpired()
             let response: Revoked = try await request(.revoke, Revoke(
                 deviceId: enrolled.deviceID, challenge: challenge.challenge, signature: signature
             ))
@@ -327,7 +328,7 @@ public actor ICloudDeviceRenewalClient {
         guard var enrolled = try await storedEnrollment() else { throw ICloudRenewalError.enrollmentRequired }
         guard enrolled.state != .revocationPending else { throw ICloudRenewalError.revocationPending }
         try await requireCurrentOwner(enrolled)
-        let challenge: Challenge
+        let challenge: ValidatedChallenge
         do {
             challenge = try await fetchChallenge(deviceID: enrolled.deviceID, purpose: "renew")
         } catch ICloudRenewalError.deviceNotAuthorized {
@@ -338,16 +339,16 @@ public actor ICloudDeviceRenewalClient {
             throw ICloudRenewalError.deviceNotAuthorized
         }
         _ = try await identity.existingPublicKey()
-        let token = try await freshToken(enrollment: enrolled, expiresAt: challenge.expiresAt)
+        let token = try await freshToken(enrollment: enrolled, window: challenge.window)
         let signature = try await signed(purpose: "renew", deviceID: enrolled.deviceID,
                                          challenge: challenge.challenge, webToken: token)
-        try requireUnexpired(challenge.expiresAt)
+        try challenge.window.requireUnexpired()
         let response: Renewed = try await request(.renew, Renew(
             deviceId: enrolled.deviceID, challenge: challenge.challenge, webToken: token, signature: signature
         ))
         enrolled.state = .enrolled
         enrolled.pendingExpiresAt = nil
-        enrolled.lastRenewedAt = try renewalDate(response.renewedAt)
+        enrolled.lastRenewedAt = renewalDate(response.renewedAt)
         try await store.save(enrolled)
         return enrolled.status
     }
@@ -376,11 +377,11 @@ public actor ICloudDeviceRenewalClient {
         try await store.delete()
     }
 
-    private func fetchChallenge(deviceID: String, purpose: String) async throws -> Challenge {
+    private func fetchChallenge(deviceID: String, purpose: String) async throws -> ValidatedChallenge {
         let response: Challenge = try await request(.challenge, ChallengeRequest(deviceId: deviceID, purpose: purpose))
         guard ICloudRenewalWire.validChallenge(response.challenge) else { throw ICloudRenewalError.invalidResponse }
-        try requireUnexpired(response.expiresAt, maximumFutureSeconds: 420)
-        return response
+        let window = try challengeWindow(expiresAt: response.expiresAt, serverNow: response.serverNow, maximumLifetime: 300)
+        return ValidatedChallenge(challenge: response.challenge, window: window)
     }
 
     private func requireCurrentOwner(_ enrollment: ICloudRenewalEnrollment) async throws {
@@ -390,12 +391,12 @@ public actor ICloudDeviceRenewalClient {
         try Task.checkCancellation()
     }
 
-    private func freshToken(enrollment: ICloudRenewalEnrollment, expiresAt: Date) async throws -> String {
-        try requireUnexpired(expiresAt)
+    private func freshToken(enrollment: ICloudRenewalEnrollment, window: ChallengeWindow) async throws -> String {
+        try window.requireUnexpired()
         let token = try await tokenProvider.fetchWebToken(apiToken: enrollment.apiToken,
                                                           expectedOwnerFingerprint: enrollment.ownerFingerprint)
         try Task.checkCancellation()
-        try requireUnexpired(expiresAt)
+        try window.requireUnexpired()
         guard !token.isEmpty, token.utf16.count <= 8192 else { throw ICloudRenewalError.appleAuthorizationRequired }
         return token
     }
@@ -409,15 +410,22 @@ public actor ICloudDeviceRenewalClient {
         return signature.base64URL
     }
 
-    private func requireUnexpired(_ expiresAt: Date, maximumFutureSeconds: TimeInterval? = nil) throws {
-        let remaining = expiresAt.timeIntervalSince(now())
-        guard remaining > 0 else { throw ICloudRenewalError.challengeExpired }
-        if let maximumFutureSeconds, remaining > maximumFutureSeconds { throw ICloudRenewalError.invalidResponse }
+    private func challengeWindow(expiresAt: Date, serverNow: Date, maximumLifetime: TimeInterval) throws -> ChallengeWindow {
+        let lifetime = expiresAt.timeIntervalSince(serverNow)
+        guard lifetime > 0 else { throw ICloudRenewalError.challengeExpired }
+        guard lifetime <= maximumLifetime + 1 else { throw ICloudRenewalError.invalidResponse }
+        // The server validates the actual expiry. Use its relative lifetime
+        // and a monotonic local deadline here, so device wall-clock changes
+        // cannot reject a valid challenge or extend a local token attempt.
+        return ChallengeWindow(deadline: ContinuousClock.now.advanced(by: .seconds(lifetime)),
+                               localExpiry: now().addingTimeInterval(lifetime))
     }
 
-    private func renewalDate(_ date: Date) throws -> Date {
-        guard abs(date.timeIntervalSince(now())) <= 300 else { throw ICloudRenewalError.invalidResponse }
-        return date
+    private func renewalDate(_ date: Date) -> Date {
+        // The server has already committed this operation. A skewed device
+        // clock must not turn its successful receipt into a local failure.
+        let receivedAt = now()
+        return abs(date.timeIntervalSince(receivedAt)) <= 300 ? date : receivedAt
     }
 
     private func request<Input: Encodable, Output: Decodable>(_ endpoint: ICloudRenewalEndpoint, _ input: Input) async throws -> Output {
@@ -473,8 +481,10 @@ public final class ICloudDeviceRenewalController {
         guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
-        do { status = try await client.status() }
-        catch { lastError = ICloudRenewalError.sanitized(error) }
+        do {
+            status = try await client.status()
+            lastError = nil
+        } catch { lastError = ICloudRenewalError.sanitized(error) }
     }
 
     @discardableResult
@@ -496,7 +506,10 @@ public final class ICloudDeviceRenewalController {
     }
 
     private func perform(_ operation: @escaping @MainActor @Sendable () async throws -> ICloudRenewalStatus) async -> Bool {
-        guard !isBusy else { return false }
+        guard !isBusy else {
+            lastError = .operationInProgress
+            return false
+        }
         isBusy = true
         let task = Task { try await operation() }
         activeOperation = task
@@ -557,6 +570,7 @@ private struct EnrollmentStarted: Decodable {
     let deviceId: String
     let challenge: String
     let expiresAt: Date
+    let serverNow: Date
     let apiToken: String
 }
 
@@ -581,6 +595,21 @@ private struct ChallengeRequest: Encodable {
 private struct Challenge: Decodable {
     let challenge: String
     let expiresAt: Date
+    let serverNow: Date
+}
+
+private struct ChallengeWindow {
+    let deadline: ContinuousClock.Instant
+    let localExpiry: Date
+
+    func requireUnexpired() throws {
+        guard ContinuousClock.now < deadline else { throw ICloudRenewalError.challengeExpired }
+    }
+}
+
+private struct ValidatedChallenge {
+    let challenge: String
+    let window: ChallengeWindow
 }
 
 private struct Renew: Encodable {

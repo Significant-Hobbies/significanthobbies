@@ -71,12 +71,19 @@ private CloudKit database and sends it only to the product's fixed companion.
 Tickets, challenges and web tokens are never saved by the client. Signed
 messages use the shared device-renewal protocol and P-256 raw signatures.
 
+Challenge lifetime comes from the companion's relative server timestamps and
+a monotonic local deadline. A successful server receipt is saved even if the
+device's wall clock is skewed.
+
 Enrollment is recorded as pending before its finish request, so a lost response
 can be recovered by a signed renewal. An invalid-device challenge cannot discard
 a still-finalizing pending identity. Revocation disables renewal locally before
 contacting the server and remains pending for manual retry if the network fails.
-The status is a local receipt of the last successful operation, while the paired
-companion verifies current server authorization.
+If the local key is unrecoverable, revoke that device using the connected
+assistant's account-authorized device revoke action, then retry native revoke to
+clear local enrollment. The status is a local receipt of the last successful
+operation, while the companion verifies current server authorization. Disable
+conflicting UI controls while the controller reports `isBusy`.
 
 ## Checks
 
