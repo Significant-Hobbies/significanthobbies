@@ -1,0 +1,473 @@
+#if os(iOS) || os(macOS)
+import CryptoKit
+import Foundation
+import Testing
+@testable import PersonalSyncKit
+
+private actor RenewalStoreFixture: ICloudRenewalStateStore {
+    private var enrollment: ICloudRenewalEnrollment?
+    private(set) var writes: [ICloudRenewalEnrollment] = []
+
+    init(_ enrollment: ICloudRenewalEnrollment? = nil) { self.enrollment = enrollment }
+    func load() -> ICloudRenewalEnrollment? { enrollment }
+    func save(_ value: ICloudRenewalEnrollment) {
+        enrollment = value
+        writes.append(value)
+    }
+    func delete() { enrollment = nil }
+}
+
+private actor RenewalIdentityFixture: ICloudRenewalSigningIdentity {
+    private var key: P256.Signing.PrivateKey?
+    private(set) var preparations = 0
+
+    init(existing: Bool = false) {
+        if existing { key = P256.Signing.PrivateKey() }
+    }
+
+    func preparePublicKey() -> Data {
+        preparations += 1
+        if key == nil { key = P256.Signing.PrivateKey() }
+        return key!.publicKey.x963Representation
+    }
+
+    func existingPublicKey() throws -> Data {
+        guard let key else { throw ICloudRenewalError.secureIdentityUnavailable }
+        return key.publicKey.x963Representation
+    }
+
+    func sign(_ message: Data) throws -> Data {
+        guard let key else { throw ICloudRenewalError.secureIdentityUnavailable }
+        return try key.signature(for: message).rawRepresentation
+    }
+
+    func delete() { key = nil }
+}
+
+private actor RenewalTokenFixture: ICloudRenewalTokenProvider {
+    private var values: [String]
+    private(set) var apiIdentifiers: [String] = []
+
+    init(_ values: [String]) { self.values = values }
+    func fetchWebToken(apiToken: String) throws -> String {
+        apiIdentifiers.append(apiToken)
+        guard !values.isEmpty else { throw ICloudRenewalError.appleAuthorizationRequired }
+        return values.removeFirst()
+    }
+}
+
+private actor RenewalTransportFixture: ICloudRenewalTransport {
+    struct Call: Sendable {
+        let endpoint: ICloudRenewalEndpoint
+        let body: Data
+    }
+    struct Step: Sendable {
+        let endpoint: ICloudRenewalEndpoint
+        let outcome: Result<Data, ICloudRenewalError>
+
+        init(_ endpoint: ICloudRenewalEndpoint, _ json: String) {
+            self.endpoint = endpoint
+            outcome = .success(Data(json.utf8))
+        }
+
+        init(_ endpoint: ICloudRenewalEndpoint, error: ICloudRenewalError) {
+            self.endpoint = endpoint
+            outcome = .failure(error)
+        }
+    }
+
+    private var steps: [Step]
+    private(set) var calls: [Call] = []
+
+    init(_ steps: [Step]) { self.steps = steps }
+
+    func post(_ endpoint: ICloudRenewalEndpoint, body: Data) throws -> Data {
+        calls.append(.init(endpoint: endpoint, body: body))
+        guard !steps.isEmpty, steps.first?.endpoint == endpoint else {
+            Issue.record("Unexpected endpoint: \(endpoint.rawValue)")
+            throw ICloudRenewalError.invalidResponse
+        }
+        return try steps.removeFirst().outcome.get()
+    }
+}
+
+
+private actor BlockingRenewalTokenFixture: ICloudRenewalTokenProvider {
+    let started: AsyncStream<Void>
+    private let signal: AsyncStream<Void>.Continuation
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    init() {
+        let pair = AsyncStream<Void>.makeStream()
+        started = pair.stream
+        signal = pair.continuation
+    }
+
+    func fetchWebToken(apiToken: String) async -> String {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            signal.yield()
+        }
+        return "cancelled-fixture-token"
+    }
+
+    func release() {
+        continuation?.resume()
+        continuation = nil
+        signal.finish()
+    }
+}
+
+@Suite("Private iCloud device renewal")
+struct ICloudDeviceRenewalTests {
+    private let now = Date(timeIntervalSince1970: 1_798_000_000)
+    private let ticket = String(repeating: "a", count: 64)
+    private let otherTicket = String(repeating: "b", count: 64)
+    private let device = String(repeating: "1", count: 64)
+    private let otherDevice = String(repeating: "2", count: 64)
+    private let enrollChallenge = String(repeating: "c", count: 64)
+    private let apiIdentifier = "fixture-public-api-identifier"
+
+    private func timestamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    private func json(_ object: [String: Any]) throws -> String {
+        String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+    }
+
+    private func start(deviceID: String? = nil, expiresAt: Date? = nil) throws -> RenewalTransportFixture.Step {
+        .init(.enrollStart, try json([
+            "deviceId": deviceID ?? device, "challenge": enrollChallenge,
+            "expiresAt": timestamp(expiresAt ?? now.addingTimeInterval(120)), "apiToken": apiIdentifier
+        ]))
+    }
+
+    private func finish() throws -> RenewalTransportFixture.Step {
+        .init(.enrollFinish, try json(["deviceId": device, "renewedAt": timestamp(now)]))
+    }
+
+    private func challenge(_ value: String = "v1.fixture.challenge", expiresAt: Date? = nil) throws -> RenewalTransportFixture.Step {
+        .init(.challenge, try json(["challenge": value, "expiresAt": timestamp(expiresAt ?? now.addingTimeInterval(120))]))
+    }
+
+    private func renewed() throws -> RenewalTransportFixture.Step {
+        .init(.renew, try json(["renewedAt": timestamp(now)]))
+    }
+
+    private func stored(state: ICloudRenewalState = .enrolled) -> ICloudRenewalEnrollment {
+        .init(deviceID: device, apiToken: apiIdentifier, state: state, lastRenewedAt: now)
+    }
+
+    private func client(_ transport: any ICloudRenewalTransport, _ tokens: any ICloudRenewalTokenProvider,
+                        _ identity: any ICloudRenewalSigningIdentity, _ store: any ICloudRenewalStateStore,
+                        product: ICloudRenewalProduct = .anchor) -> ICloudDeviceRenewalClient {
+        let fixed = now
+        return .init(product: product, transport: transport, tokenProvider: tokens,
+                     identity: identity, store: store, now: { fixed })
+    }
+
+    private func object(_ call: RenewalTransportFixture.Call) throws -> [String: Any] {
+        try #require(JSONSerialization.jsonObject(with: call.body) as? [String: Any])
+    }
+
+    private func base64URLDecode(_ value: String) throws -> Data {
+        let padded = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        return try #require(Data(base64Encoded: padded + String(repeating: "=", count: (4 - padded.count % 4) % 4)))
+    }
+
+    private func verifySignature(_ body: [String: Any], publicKey: P256.Signing.PublicKey,
+                                 purpose: String, challenge: String, token: String) throws {
+        let encoded = try #require(body["signature"] as? String)
+        #expect(encoded.count == 86)
+        #expect(!encoded.contains("="))
+        let signature = try P256.Signing.ECDSASignature(rawRepresentation: base64URLDecode(encoded))
+        let message = ICloudRenewalWire.signedMessage(product: .anchor, purpose: purpose,
+                                                      deviceID: device, challenge: challenge, webToken: token)
+        #expect(publicKey.isValidSignature(signature, for: message))
+    }
+
+    @Test("Enrollment, fresh renewal and revoke use exact signed bodies and no persisted web token")
+    func lifecycle() async throws {
+        let transport = RenewalTransportFixture([
+            try start(), try finish(), try challenge("renew.fixture"), try renewed(),
+            try challenge("revoke.fixture"), .init(.revoke, "{\"revoked\":true}")
+        ])
+        let tokens = RenewalTokenFixture(["fixture-enroll-web-token", "fixture-renew-web-token"])
+        let identity = RenewalIdentityFixture()
+        let store = RenewalStoreFixture()
+        let client = client(transport, tokens, identity, store)
+
+        #expect(try await client.status() == .notEnrolled)
+        await #expect(throws: ICloudRenewalError.confirmationRequired) {
+            try await client.enroll(ticket: ticket, name: "Mac", confirmed: false)
+        }
+        await #expect(throws: ICloudRenewalError.invalidTicket) {
+            try await client.enroll(ticket: "not-a-ticket", name: "Mac", confirmed: true)
+        }
+        #expect(await transport.calls.isEmpty)
+
+        let enrolled = try await client.enroll(ticket: ticket, name: " Work Mac ", confirmed: true)
+        #expect(enrolled.state == .enrolled)
+        #expect(enrolled.deviceID == device)
+        #expect(enrolled.lastRenewedAt == now)
+        #expect(await store.writes.map(\.state) == [.pendingEnrollment, .enrolled])
+        #expect(try await client.renewIfNeeded() == enrolled)
+        #expect(await transport.calls.count == 2)
+        #expect(try await client.renew().state == .enrolled)
+
+        await #expect(throws: ICloudRenewalError.confirmationRequired) { try await client.revoke(confirmed: false) }
+        #expect(try await client.revoke(confirmed: true) == .notEnrolled)
+        #expect(await store.load() == nil)
+        await #expect(throws: ICloudRenewalError.secureIdentityUnavailable) { try await identity.existingPublicKey() }
+        #expect(await tokens.apiIdentifiers == [apiIdentifier, apiIdentifier])
+
+        let calls = await transport.calls
+        #expect(calls.map(\.endpoint) == [.enrollStart, .enrollFinish, .challenge, .renew, .challenge, .revoke])
+        let startBody = try object(calls[0])
+        #expect(Set(startBody.keys) == ["ticket", "publicKey", "name"])
+        #expect(startBody["name"] as? String == "Work Mac")
+        let encodedKey = try #require(startBody["publicKey"] as? String)
+        #expect(encodedKey.count == 87)
+        let rawPublicKey = try base64URLDecode(encodedKey)
+        #expect(rawPublicKey.count == 65 && rawPublicKey.first == 4)
+        let publicKey = try P256.Signing.PublicKey(x963Representation: rawPublicKey)
+
+        let enrollBody = try object(calls[1])
+        #expect(Set(enrollBody.keys) == ["ticket", "deviceId", "challenge", "webToken", "signature"])
+        try verifySignature(enrollBody, publicKey: publicKey, purpose: "enroll", challenge: enrollChallenge,
+                            token: "fixture-enroll-web-token")
+        let renewChallenge = try object(calls[2])
+        #expect(Set(renewChallenge.keys) == ["deviceId", "purpose"])
+        #expect(renewChallenge["purpose"] as? String == "renew")
+        let renewBody = try object(calls[3])
+        #expect(Set(renewBody.keys) == ["deviceId", "challenge", "webToken", "signature"])
+        try verifySignature(renewBody, publicKey: publicKey, purpose: "renew", challenge: "renew.fixture",
+                            token: "fixture-renew-web-token")
+        let revokeBody = try object(calls[5])
+        #expect(Set(revokeBody.keys) == ["deviceId", "challenge", "signature"])
+        try verifySignature(revokeBody, publicKey: publicKey, purpose: "revoke", challenge: "revoke.fixture", token: "")
+
+        let persisted = String(decoding: try JSONEncoder().encode(await store.writes), as: UTF8.self)
+        #expect(!persisted.contains("fixture-enroll-web-token"))
+        #expect(!persisted.contains("fixture-renew-web-token"))
+        #expect(!persisted.contains(ticket))
+        #expect(!persisted.contains(enrollChallenge))
+        #expect(persisted.contains(apiIdentifier))
+    }
+
+    @Test("Lost finish acknowledgement is recoverable without a new signing identity")
+    func interruptedEnrollment() async throws {
+        let transport = RenewalTransportFixture([
+            try start(), .init(.enrollFinish, error: .networkUnavailable),
+            try challenge(), try renewed()
+        ])
+        let tokens = RenewalTokenFixture(["discarded-fixture-token", "fresh-recovery-token"])
+        let identity = RenewalIdentityFixture()
+        let store = RenewalStoreFixture()
+        let client = client(transport, tokens, identity, store)
+        await #expect(throws: ICloudRenewalError.networkUnavailable) {
+            try await client.enroll(ticket: ticket, name: "Mac", confirmed: true)
+        }
+        #expect(try await client.status().state == .pendingEnrollment)
+        let restored = try await client.renew()
+        #expect(restored.state == .enrolled)
+        #expect(restored.deviceID == device)
+        #expect(await identity.preparations == 1)
+        #expect(await tokens.apiIdentifiers.count == 2)
+        let calls = await transport.calls
+        #expect(try object(calls[3])["webToken"] as? String == "fresh-recovery-token")
+    }
+
+    @Test("Busy enrollment can retry the same ticket with a fresh credential and key")
+    func busyEnrollment() async throws {
+        let transport = RenewalTransportFixture([
+            try start(), .init(.enrollFinish, error: .busy),
+            try start(), try finish()
+        ])
+        let tokens = RenewalTokenFixture(["first-fixture-token", "second-fixture-token"])
+        let identity = RenewalIdentityFixture()
+        let store = RenewalStoreFixture()
+        let client = client(transport, tokens, identity, store)
+        await #expect(throws: ICloudRenewalError.busy) {
+            try await client.enroll(ticket: ticket, name: "Mac", confirmed: true)
+        }
+        #expect(try await client.status().state == .pendingEnrollment)
+        #expect(try await client.enroll(ticket: ticket, name: "Mac", confirmed: true).state == .enrolled)
+        #expect(await identity.preparations == 1)
+        let calls = await transport.calls
+        #expect(try object(calls[0])["publicKey"] as? String == object(calls[2])["publicKey"] as? String)
+        #expect(try object(calls[1])["webToken"] as? String != object(calls[3])["webToken"] as? String)
+    }
+
+    @Test("A different ticket cannot replace the ambiguous pending enrollment")
+    func pendingCannotBeOverwritten() async throws {
+        let transport = RenewalTransportFixture([
+            try start(), .init(.enrollFinish, error: .networkUnavailable),
+            try start(deviceID: otherDevice)
+        ])
+        let tokens = RenewalTokenFixture(["fixture-token"])
+        let identity = RenewalIdentityFixture()
+        let store = RenewalStoreFixture()
+        let client = client(transport, tokens, identity, store)
+        await #expect(throws: ICloudRenewalError.networkUnavailable) {
+            try await client.enroll(ticket: ticket, name: "Mac", confirmed: true)
+        }
+        await #expect(throws: ICloudRenewalError.pendingEnrollment) {
+            try await client.enroll(ticket: otherTicket, name: "Mac", confirmed: true)
+        }
+        #expect(try await client.status().deviceID == device)
+        #expect(await tokens.apiIdentifiers.count == 1)
+    }
+
+    @Test("Revocation is locally durable before the network succeeds")
+    func revokeRetry() async throws {
+        let transport = RenewalTransportFixture([
+            .init(.challenge, error: .networkUnavailable),
+            .init(.challenge, error: .deviceNotAuthorized)
+        ])
+        let tokens = RenewalTokenFixture([])
+        let identity = RenewalIdentityFixture(existing: true)
+        let store = RenewalStoreFixture(stored())
+        let client = client(transport, tokens, identity, store)
+        await #expect(throws: ICloudRenewalError.networkUnavailable) { try await client.revoke(confirmed: true) }
+        #expect(try await client.status().state == .revocationPending)
+        #expect(try await client.renewIfNeeded(minimumInterval: 0).state == .revocationPending)
+        await #expect(throws: ICloudRenewalError.revocationPending) { try await client.renew() }
+        #expect(await transport.calls.count == 1)
+        #expect(try await client.revoke(confirmed: true) == .notEnrolled)
+        #expect(await store.load() == nil)
+        #expect(await tokens.apiIdentifiers.isEmpty)
+    }
+
+    @Test("Only a challenge authorization failure proves that the recorded device no longer exists")
+    func invalidDeviceScope() async throws {
+        let transport = RenewalTransportFixture([
+            try challenge(), .init(.renew, error: .deviceNotAuthorized),
+            .init(.challenge, error: .deviceNotAuthorized)
+        ])
+        let identity = RenewalIdentityFixture(existing: true)
+        let store = RenewalStoreFixture(stored())
+        let client = client(transport, RenewalTokenFixture(["fixture-token"]), identity, store)
+        await #expect(throws: ICloudRenewalError.deviceNotAuthorized) { try await client.renew() }
+        #expect(try await client.status().state == .enrolled)
+        await #expect(throws: ICloudRenewalError.deviceNotAuthorized) { try await client.renew() }
+        #expect(try await client.status() == .notEnrolled)
+        await #expect(throws: ICloudRenewalError.secureIdentityUnavailable) { try await identity.existingPublicKey() }
+    }
+
+    @Test("Pending enrollment signing identity survives a delayed finish and revocation disables renewal")
+    func pendingMissingDeviceGrace() async throws {
+        var pending = stored(state: .pendingEnrollment)
+        pending.lastRenewedAt = nil
+        pending.pendingExpiresAt = now.addingTimeInterval(100)
+        let tokens = RenewalTokenFixture([])
+        let transport = RenewalTransportFixture([
+            .init(.challenge, error: .deviceNotAuthorized),
+            .init(.challenge, error: .deviceNotAuthorized)
+        ])
+        let identity = RenewalIdentityFixture(existing: true)
+        let store = RenewalStoreFixture(pending)
+        let client = client(transport, tokens, identity, store)
+        await #expect(throws: ICloudRenewalError.pendingEnrollment) { try await client.renew() }
+        #expect(try await client.status().state == .pendingEnrollment)
+        #expect(try await identity.existingPublicKey().count == 65)
+        await #expect(throws: ICloudRenewalError.pendingEnrollment) { try await client.revoke(confirmed: true) }
+        #expect(try await client.status().state == .revocationPending)
+        #expect(try await client.renewIfNeeded(minimumInterval: 0).state == .revocationPending)
+        #expect(await tokens.apiIdentifiers.isEmpty)
+
+        pending.pendingExpiresAt = now.addingTimeInterval(-181)
+        let expiredStore = RenewalStoreFixture(pending)
+        let expiredIdentity = RenewalIdentityFixture(existing: true)
+        let expiredClient = self.client(RenewalTransportFixture([.init(.challenge, error: .deviceNotAuthorized)]),
+                                        tokens, expiredIdentity, expiredStore)
+        await #expect(throws: ICloudRenewalError.deviceNotAuthorized) { try await expiredClient.renew() }
+        #expect(try await expiredClient.status() == .notEnrolled)
+        #expect(await expiredStore.load() == nil)
+    }
+
+    @Test("Concurrent operation and cancellation prevent a token from being sent after consent flow stops")
+    func concurrentCancellation() async throws {
+        let tokens = BlockingRenewalTokenFixture()
+        let transport = RenewalTransportFixture([try start()])
+        let store = RenewalStoreFixture()
+        let client = client(transport, tokens, RenewalIdentityFixture(), store)
+        let operation = Task { try await client.enroll(ticket: ticket, name: "Mac", confirmed: true) }
+        var iterator = tokens.started.makeAsyncIterator()
+        _ = await iterator.next()
+        #expect(try await client.status().state == .pendingEnrollment)
+        await #expect(throws: ICloudRenewalError.operationInProgress) { try await client.revoke(confirmed: true) }
+        operation.cancel()
+        await tokens.release()
+        await #expect(throws: ICloudRenewalError.cancelled) { try await operation.value }
+        #expect(await transport.calls.map(\.endpoint) == [.enrollStart])
+        #expect(try await client.status().state == .pendingEnrollment)
+    }
+
+    @Test("Transport rejects redirect targets even on the same origin")
+    func redirectsDenied() async throws {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let delegate = ICloudRenewalNoRedirect()
+        #expect(delegate.responds(to: #selector(URLSessionTaskDelegate.urlSession(_:task:willPerformHTTPRedirection:newRequest:completionHandler:))))
+        let source = try ICloudRenewalHTTPTransport.endpointURL(product: .anchor, endpoint: .renew)
+        let task = session.dataTask(with: source)
+        defer { task.cancel() }
+        let response = try #require(HTTPURLResponse(url: source, statusCode: 307, httpVersion: nil, headerFields: nil))
+        for target in [source, URL(string: "https://different.example/icloud/device/renew")!] {
+            let denied = await withCheckedContinuation { continuation in
+                delegate.urlSession(session, task: task, willPerformHTTPRedirection: response,
+                                                     newRequest: URLRequest(url: target)) { forwarded in
+                    continuation.resume(returning: forwarded == nil)
+                }
+            }
+            #expect(denied)
+        }
+    }
+
+    @Test("Expired or malformed challenges fail before fetching an Apple token")
+    func invalidChallenge() async throws {
+        let transport = RenewalTransportFixture([
+            try challenge(expiresAt: now.addingTimeInterval(-1)),
+            try challenge("invalid\nchallenge")
+        ])
+        let tokens = RenewalTokenFixture([])
+        let client = client(transport, tokens, RenewalIdentityFixture(existing: true), RenewalStoreFixture(stored()))
+        await #expect(throws: ICloudRenewalError.challengeExpired) { try await client.renew() }
+        await #expect(throws: ICloudRenewalError.invalidResponse) { try await client.renew() }
+        #expect(await tokens.apiIdentifiers.isEmpty)
+    }
+
+    @Test("A missing enrolled identity never generates a replacement or obtains an Apple token")
+    func missingIdentity() async throws {
+        let transport = RenewalTransportFixture([try challenge()])
+        let tokens = RenewalTokenFixture([])
+        let identity = RenewalIdentityFixture()
+        let client = client(transport, tokens, identity, RenewalStoreFixture(stored()))
+        await #expect(throws: ICloudRenewalError.secureIdentityUnavailable) { try await client.renew() }
+        #expect(await identity.preparations == 0)
+        #expect(await tokens.apiIdentifiers.isEmpty)
+    }
+
+    @Test("Canonical product origins, signature bytes and error codes are fixed")
+    func wireContract() throws {
+        let anchor = try ICloudRenewalHTTPTransport.endpointURL(product: .anchor, endpoint: .renew)
+        let calorie = try ICloudRenewalHTTPTransport.endpointURL(product: .calorie, endpoint: .enrollStart)
+        #expect(anchor.absoluteString == "https://anchor-icloud-mcp.sarthakagrawal927.workers.dev/icloud/device/renew")
+        #expect(calorie.absoluteString == "https://calorie-icloud-mcp.sarthakagrawal927.workers.dev/icloud/device/enroll/start")
+        #expect(anchor.query == nil && calorie.query == nil)
+        #expect(ICloudRenewalProduct.anchor.containerIdentifier == "iCloud.com.significanthobbies.anchor")
+        #expect(ICloudRenewalProduct.calorie.containerIdentifier == "iCloud.com.significanthobbies.calorie")
+        let message = String(decoding: ICloudRenewalWire.signedMessage(product: .calorie, purpose: "revoke",
+                                                                        deviceID: device, challenge: "fixture", webToken: ""), as: UTF8.self)
+        #expect(message == "fleet-icloud-device-v1\ncalorie\nrevoke\n" + device + "\nfixture\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        let rawError = Data("{\"error\":{\"code\":\"invalid_device\",\"message\":\"secret-fixture\"}}".utf8)
+        #expect(ICloudRenewalHTTPTransport.serverError(rawError, status: 403) == .deviceNotAuthorized)
+        #expect(ICloudRenewalHTTPTransport.serverError(rawError, status: 500) != .deviceNotAuthorized)
+        #expect(!ICloudRenewalHTTPTransport.serverError(rawError, status: 403).localizedDescription.contains("secret-fixture"))
+    }
+}
+#endif
