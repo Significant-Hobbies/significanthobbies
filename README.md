@@ -25,6 +25,66 @@ Their runtime and local data identities did not move.
 Journal has since been removed from the Fleet product lineup; its independent
 source and compatibility history are retained.
 
+## Private iCloud device authorization renewal
+
+PersonalSyncKit provides a native enrollment and renewal client for a product's
+private iCloud companion. It uses the existing Apple Account on the device and
+the companion's dedicated CloudKit API identifier, without changing the app's
+local document or its CloudKit records.
+
+Calorie and Anchor have explicit product bindings. A new native app must add its
+own HTTPS companion origin and CloudKit container to `ICloudRenewalProduct`.
+Callers cannot substitute arbitrary token destinations.
+
+A product's own settings UI can use the design-neutral observable controller.
+
+```swift
+let renewal = ICloudDeviceRenewalController(product: .calorie)
+await renewal.refreshStatus()
+
+// After the user requests begin_icloud_device_enrollment from the connected
+// assistant, pastes the ticket and confirms enrollment in the native app:
+await renewal.enroll(ticket: ticket, name: "Calorie iPhone", confirmed: true)
+
+// Invoke on the active scene only, after checking the app's journal/account
+// binding. The client does not start a timer or a background task.
+await renewal.renewIfNeeded(minimumInterval: 900)
+// When that scene becomes inactive or the app's account access changes:
+renewal.cancelCurrentOperation()
+
+// After explicit local confirmation:
+await renewal.revoke(confirmed: true)
+```
+
+The caller can render `status.state`, `status.lastRenewedAt`, `isBusy`, and the
+fixed `lastError` description. For an app-level service without view state,
+`ICloudDeviceRenewalClient` exposes the same asynchronous operations, returning
+a status or throwing a sanitized error.
+
+The device identity is a P-256 key backed by Secure Enclave when available, with
+a device-only Keychain fallback on hardware without it. The enrollment metadata
+and dedicated API identifier stay in non-synchronizing device-only Keychain
+items. A fingerprint of the native Apple owner is bound to the enrollment and
+checked on foreground renewal attempts, including before and after obtaining
+a token. Each challenge obtains a fresh Apple web authentication token from the
+private CloudKit database and sends it only to the product's fixed companion.
+Tickets, challenges and web tokens are never saved by the client. Signed
+messages use the shared device-renewal protocol and P-256 raw signatures.
+
+Challenge lifetime comes from the companion's relative server timestamps and
+a monotonic local deadline. A successful server receipt is saved even if the
+device's wall clock is skewed.
+
+Enrollment is recorded as pending before its finish request, so a lost response
+can be recovered by a signed renewal. An invalid-device challenge cannot discard
+a still-finalizing pending identity. Revocation disables renewal locally before
+contacting the server and remains pending for manual retry if the network fails.
+If the local key is unrecoverable, revoke that device using the connected
+assistant's account-authorized device revoke action, then retry native revoke to
+clear local enrollment. The status is a local receipt of the last successful
+operation, while the companion verifies current server authorization. Disable
+conflicting UI controls while the controller reports `isBusy`.
+
 ## Checks
 
 ```bash
