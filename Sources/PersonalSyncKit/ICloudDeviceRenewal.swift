@@ -52,6 +52,7 @@ public enum ICloudRenewalError: LocalizedError, Equatable, Sendable {
     case secureIdentityUnavailable
     case appleAccountUnavailable
     case appleAuthorizationRequired
+    case browserPairingRequired
     case accountMismatch
     case invalidResponse
     case enrollmentExpired
@@ -77,6 +78,7 @@ public enum ICloudRenewalError: LocalizedError, Equatable, Sendable {
         case .secureIdentityUnavailable: "This device's signing identity is unavailable. Revoke this device from the connected assistant, then retry local revocation."
         case .appleAccountUnavailable: "Sign in to iCloud on this device and try again."
         case .appleAuthorizationRequired: "Apple could not renew the iCloud authorization. Try again while signed in."
+        case .browserPairingRequired: "Apple requires browser authorization for this private iCloud connection. Ask your connected assistant to connect iCloud in your browser."
         case .accountMismatch: "Use the Apple Account associated with this connected journal."
         case .invalidResponse: "The iCloud connection service returned an invalid response."
         case .enrollmentExpired: "The enrollment attempt expired or was consumed. Request a new ticket or recover a pending enrollment."

@@ -97,6 +97,7 @@ final class ICloudRenewalHTTPTransport: ICloudRenewalTransport {
         case "account_mismatch": .accountMismatch
         case "busy" where status == 409: .busy
         case "reconnect_required": .appleAuthorizationRequired
+        case "browser_pairing_required" where status == 403: .browserPairingRequired
         case "device_limit": .deviceLimit
         case "invalid_input": .invalidResponse
         case "upstream_error", "unavailable": .serviceUnavailable
