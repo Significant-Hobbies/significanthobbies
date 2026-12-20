@@ -1,4 +1,5 @@
 #if os(iOS) || os(macOS)
+import CloudKit
 import CryptoKit
 import Foundation
 import Testing
@@ -49,10 +50,15 @@ private let fixtureOwnerFingerprint = String(repeating: "d", count: 64)
 private actor RenewalTokenFixture: ICloudRenewalTokenProvider {
     private var values: [String]
     private var owner = fixtureOwnerFingerprint
+    private var lookupError: ICloudRenewalError?
     private(set) var apiIdentifiers: [String] = []
 
     init(_ values: [String]) { self.values = values }
-    func currentOwnerFingerprint() -> String { owner }
+    func currentOwnerFingerprint() throws -> String {
+        if let lookupError { throw lookupError }
+        return owner
+    }
+    func setLookupError(_ value: ICloudRenewalError?) { lookupError = value }
     func switchOwner(_ value: String) { owner = value }
     func fetchWebToken(apiToken: String, expectedOwnerFingerprint: String) throws -> String {
         guard owner == expectedOwnerFingerprint else { throw ICloudRenewalError.accountMismatch }
@@ -488,6 +494,8 @@ struct ICloudDeviceRenewalTests {
         var iterator = tokens.started.makeAsyncIterator()
         _ = await iterator.next()
         #expect(controller.isBusy)
+        #expect(await controller.renewIfNeeded() == false)
+        #expect(controller.lastError == nil)
         controller.cancelCurrentOperation()
         await tokens.release()
         #expect(await operation.value == false)
@@ -518,7 +526,7 @@ struct ICloudDeviceRenewalTests {
         }
     }
 
-    @Test("Clock skew does not discard a successful server enrollment or renewal receipt", arguments: [-3600.0, 3600.0])
+    @Test("Clock skew does not discard a successful server enrollment or renewal receipt", arguments: [-3600.0, 60.0, 3600.0])
     func clockSkew(_ offset: TimeInterval) async throws {
         let server = now.addingTimeInterval(offset)
         let transport = RenewalTransportFixture([
@@ -535,6 +543,25 @@ struct ICloudDeviceRenewalTests {
         #expect(renewed.state == .enrolled)
         #expect(renewed.lastRenewedAt == now)
         #expect(await store.load()?.state == .enrolled)
+        #expect(try await client.renewIfNeeded(minimumInterval: 900) == renewed)
+        #expect(await transport.calls.count == 4)
+    }
+
+    @Test("A fresh local receipt survives transient owner lookup failure without requesting a web token")
+    func freshReceiptOffline() async throws {
+        let tokens = RenewalTokenFixture([])
+        let transport = RenewalTransportFixture([])
+        let client = client(transport, tokens, RenewalIdentityFixture(existing: true), RenewalStoreFixture(stored()))
+        await tokens.setLookupError(.networkUnavailable)
+        #expect(try await client.renewIfNeeded(minimumInterval: 900).state == .enrolled)
+        #expect(await transport.calls.isEmpty)
+        #expect(await tokens.apiIdentifiers.isEmpty)
+        await #expect(throws: ICloudRenewalError.networkUnavailable) { try await client.renewIfNeeded(minimumInterval: 0) }
+        await tokens.setLookupError(.appleAccountUnavailable)
+        await #expect(throws: ICloudRenewalError.appleAccountUnavailable) { try await client.renewIfNeeded(minimumInterval: 900) }
+        await tokens.setLookupError(.cancelled)
+        await #expect(throws: ICloudRenewalError.cancelled) { try await client.renewIfNeeded(minimumInterval: 900) }
+        #expect(await transport.calls.isEmpty)
     }
 
     @Test("Expired or malformed challenges fail before fetching an Apple token")
@@ -628,6 +655,10 @@ struct ICloudDeviceRenewalTests {
         #expect(!ICloudRenewalHTTPTransport.serverError(rawError, status: 403).localizedDescription.contains("secret-fixture"))
         #expect(ICloudRenewalHTTPTransport.serverError(Data("unavailable".utf8), status: 503) == .serviceUnavailable)
         #expect(ICloudRenewalHTTPTransport.serverError(Data("throttled".utf8), status: 429) == .busy)
+        #expect(ICloudRenewalCloudKitTokenProvider.ownerLookupError(NSError(domain: CKErrorDomain, code: CKError.Code.networkFailure.rawValue)) == .networkUnavailable)
+        #expect(ICloudRenewalCloudKitTokenProvider.ownerLookupError(NSError(domain: CKErrorDomain, code: CKError.Code.notAuthenticated.rawValue)) == .appleAccountUnavailable)
+        #expect(ICloudRenewalCloudKitTokenProvider.ownerLookupError(NSError(domain: CKErrorDomain, code: CKError.Code.operationCancelled.rawValue)) == .cancelled)
+        #expect(ICloudRenewalCloudKitTokenProvider.ownerLookupError(CancellationError()) == .cancelled)
     }
 }
 #endif

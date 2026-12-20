@@ -286,7 +286,14 @@ public actor ICloudDeviceRenewalClient {
             if enrolled.state == .enrolled, let renewedAt = enrolled.lastRenewedAt {
                 let elapsed = now().timeIntervalSince(renewedAt)
                 if elapsed >= 0, elapsed < minimumInterval {
-                    try await requireCurrentOwner(enrolled)
+                    do {
+                        try await requireCurrentOwner(enrolled)
+                    } catch let error as ICloudRenewalError where
+                        [.networkUnavailable, .serviceUnavailable, .busy].contains(error) {
+                        // There is no renewal due. A transient Apple lookup
+                        // failure does not erase a recent local receipt, and
+                        // no Apple token or companion request is made.
+                    }
                     return enrolled.status
                 }
             }
@@ -425,7 +432,7 @@ public actor ICloudDeviceRenewalClient {
         // The server has already committed this operation. A skewed device
         // clock must not turn its successful receipt into a local failure.
         let receivedAt = now()
-        return abs(date.timeIntervalSince(receivedAt)) <= 300 ? date : receivedAt
+        return abs(date.timeIntervalSince(receivedAt)) <= 300 ? min(date, receivedAt) : receivedAt
     }
 
     private func request<Input: Encodable, Output: Decodable>(_ endpoint: ICloudRenewalEndpoint, _ input: Input) async throws -> Output {
@@ -497,7 +504,7 @@ public final class ICloudDeviceRenewalController {
 
     @discardableResult
     public func renewIfNeeded(minimumInterval: TimeInterval = 300) async -> Bool {
-        await perform { [client] in try await client.renewIfNeeded(minimumInterval: minimumInterval) }
+        await perform(reportBusy: false) { [client] in try await client.renewIfNeeded(minimumInterval: minimumInterval) }
     }
 
     @discardableResult
@@ -505,9 +512,9 @@ public final class ICloudDeviceRenewalController {
         await perform { [client] in try await client.revoke(confirmed: confirmed) }
     }
 
-    private func perform(_ operation: @escaping @MainActor @Sendable () async throws -> ICloudRenewalStatus) async -> Bool {
+    private func perform(reportBusy: Bool = true, _ operation: @escaping @MainActor @Sendable () async throws -> ICloudRenewalStatus) async -> Bool {
         guard !isBusy else {
-            lastError = .operationInProgress
+            if reportBusy { lastError = .operationInProgress }
             return false
         }
         isBusy = true

@@ -150,10 +150,27 @@ struct ICloudRenewalCloudKitTokenProvider: ICloudRenewalTokenProvider {
 
     private func owner(in container: CKContainer) async throws -> CKRecord.ID {
         do {
-            guard try await container.accountStatus() == .available else { throw ICloudRenewalError.appleAccountUnavailable }
+            switch try await container.accountStatus() {
+            case .available: break
+            case .noAccount, .restricted: throw ICloudRenewalError.appleAccountUnavailable
+            case .couldNotDetermine, .temporarilyUnavailable: throw ICloudRenewalError.serviceUnavailable
+            @unknown default: throw ICloudRenewalError.serviceUnavailable
+            }
             return try await container.userRecordID()
         } catch let error as ICloudRenewalError { throw error }
-        catch { throw ICloudRenewalError.appleAccountUnavailable }
+        catch { throw Self.ownerLookupError(error, taskCancelled: Task.isCancelled) }
+    }
+
+    static func ownerLookupError(_ error: Error, taskCancelled: Bool = false) -> ICloudRenewalError {
+        if taskCancelled || error is CancellationError { return .cancelled }
+        guard let code = (error as? CKError)?.code else { return .serviceUnavailable }
+        switch code {
+        case .operationCancelled: return .cancelled
+        case .notAuthenticated: return .appleAccountUnavailable
+        case .networkUnavailable, .networkFailure: return .networkUnavailable
+        case .requestRateLimited, .zoneBusy: return .busy
+        default: return .serviceUnavailable
+        }
     }
 
     private static func fingerprint(_ owner: CKRecord.ID) -> String {
