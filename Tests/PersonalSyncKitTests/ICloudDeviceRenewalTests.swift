@@ -44,12 +44,18 @@ private actor RenewalIdentityFixture: ICloudRenewalSigningIdentity {
     func delete() { key = nil }
 }
 
+private let fixtureOwnerFingerprint = String(repeating: "d", count: 64)
+
 private actor RenewalTokenFixture: ICloudRenewalTokenProvider {
     private var values: [String]
+    private var owner = fixtureOwnerFingerprint
     private(set) var apiIdentifiers: [String] = []
 
     init(_ values: [String]) { self.values = values }
-    func fetchWebToken(apiToken: String) throws -> String {
+    func currentOwnerFingerprint() -> String { owner }
+    func switchOwner(_ value: String) { owner = value }
+    func fetchWebToken(apiToken: String, expectedOwnerFingerprint: String) throws -> String {
+        guard owner == expectedOwnerFingerprint else { throw ICloudRenewalError.accountMismatch }
         apiIdentifiers.append(apiToken)
         guard !values.isEmpty else { throw ICloudRenewalError.appleAuthorizationRequired }
         return values.removeFirst()
@@ -103,7 +109,8 @@ private actor BlockingRenewalTokenFixture: ICloudRenewalTokenProvider {
         signal = pair.continuation
     }
 
-    func fetchWebToken(apiToken: String) async -> String {
+    func currentOwnerFingerprint() -> String { fixtureOwnerFingerprint }
+    func fetchWebToken(apiToken: String, expectedOwnerFingerprint: String) async -> String {
         await withCheckedContinuation { continuation in
             self.continuation = continuation
             signal.yield()
@@ -158,7 +165,7 @@ struct ICloudDeviceRenewalTests {
     }
 
     private func stored(state: ICloudRenewalState = .enrolled) -> ICloudRenewalEnrollment {
-        .init(deviceID: device, apiToken: apiIdentifier, state: state, lastRenewedAt: now)
+        .init(deviceID: device, apiToken: apiIdentifier, ownerFingerprint: fixtureOwnerFingerprint, state: state, lastRenewedAt: now)
     }
 
     private func client(_ transport: any ICloudRenewalTransport, _ tokens: any ICloudRenewalTokenProvider,
@@ -407,6 +414,28 @@ struct ICloudDeviceRenewalTests {
         #expect(try await client.status().state == .pendingEnrollment)
     }
 
+    @Test("A product can cancel its active renewal controller when the scene closes")
+    @MainActor
+    func controllerCancellation() async throws {
+        let tokens = BlockingRenewalTokenFixture()
+        let transport = RenewalTransportFixture([try start()])
+        let client = client(transport, tokens, RenewalIdentityFixture(), RenewalStoreFixture())
+        let controller = ICloudDeviceRenewalController(client: client)
+        let operation = Task { @MainActor in
+            await controller.enroll(ticket: ticket, name: "Phone", confirmed: true)
+        }
+        var iterator = tokens.started.makeAsyncIterator()
+        _ = await iterator.next()
+        #expect(controller.isBusy)
+        controller.cancelCurrentOperation()
+        await tokens.release()
+        #expect(await operation.value == false)
+        #expect(!controller.isBusy)
+        #expect(controller.status.state == .pendingEnrollment)
+        #expect(controller.lastError == .cancelled)
+        #expect(await transport.calls.map(\.endpoint) == [.enrollStart])
+    }
+
     @Test("Transport rejects redirect targets even on the same origin")
     func redirectsDenied() async throws {
         let session = URLSession(configuration: .ephemeral)
@@ -438,6 +467,29 @@ struct ICloudDeviceRenewalTests {
         let client = client(transport, tokens, RenewalIdentityFixture(existing: true), RenewalStoreFixture(stored()))
         await #expect(throws: ICloudRenewalError.challengeExpired) { try await client.renew() }
         await #expect(throws: ICloudRenewalError.invalidResponse) { try await client.renew() }
+        #expect(await tokens.apiIdentifiers.isEmpty)
+    }
+
+    @Test("A changed native Apple account cannot renew even during a not-yet-due foreground check")
+    func ownerBinding() async throws {
+        let tokens = RenewalTokenFixture([])
+        let transport = RenewalTransportFixture([
+            try challenge("revoke.fixture"), .init(.revoke, "{\"revoked\":true}")
+        ])
+        let identity = RenewalIdentityFixture(existing: true)
+        let store = RenewalStoreFixture(stored())
+        let client = client(transport, tokens, identity, store)
+        await tokens.switchOwner(String(repeating: "e", count: 64))
+        await #expect(throws: ICloudRenewalError.accountMismatch) {
+            try await client.renewIfNeeded(minimumInterval: 900)
+        }
+        await #expect(throws: ICloudRenewalError.accountMismatch) { try await client.renew() }
+        #expect(await transport.calls.isEmpty)
+        #expect(await tokens.apiIdentifiers.isEmpty)
+        #expect(try await client.status().state == .enrolled)
+        // Device signing revocation remains available after the Apple switch.
+        #expect(try await client.revoke(confirmed: true) == .notEnrolled)
+        #expect(await transport.calls.map(\.endpoint) == [.challenge, .revoke])
         #expect(await tokens.apiIdentifiers.isEmpty)
     }
 

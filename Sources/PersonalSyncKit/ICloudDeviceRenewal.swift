@@ -102,6 +102,9 @@ public enum ICloudRenewalError: LocalizedError, Equatable, Sendable {
 struct ICloudRenewalEnrollment: Codable, Equatable, Sendable {
     var deviceID: String
     var apiToken: String
+    // Bind this enrollment locally to the native Apple owner as well as its
+    // server-side owner pin. Only a fingerprint is retained.
+    var ownerFingerprint: String
     var state: ICloudRenewalState
     var lastRenewedAt: Date?
     // Only the non-secret expiry is retained, to avoid losing a signing key
@@ -115,6 +118,7 @@ struct ICloudRenewalEnrollment: Codable, Equatable, Sendable {
     var valid: Bool {
         ICloudRenewalWire.isHexID(deviceID)
             && ICloudRenewalWire.validAPIIdentifier(apiToken)
+            && ICloudRenewalWire.isHexID(ownerFingerprint)
             && state != .notEnrolled
             && (state != .pendingEnrollment || pendingExpiresAt != nil)
     }
@@ -136,7 +140,8 @@ protocol ICloudRenewalSigningIdentity: Sendable {
 }
 
 protocol ICloudRenewalTokenProvider: Sendable {
-    func fetchWebToken(apiToken: String) async throws -> String
+    func currentOwnerFingerprint() async throws -> String
+    func fetchWebToken(apiToken: String, expectedOwnerFingerprint: String) async throws -> String
 }
 
 enum ICloudRenewalEndpoint: String, Sendable {
@@ -215,6 +220,10 @@ public actor ICloudDeviceRenewalClient {
             if existing?.state == .enrolled { throw ICloudRenewalError.alreadyEnrolled }
             if existing?.state == .revocationPending { throw ICloudRenewalError.revocationPending }
 
+            let ownerFingerprint = try await tokenProvider.currentOwnerFingerprint()
+            guard ICloudRenewalWire.isHexID(ownerFingerprint) else { throw ICloudRenewalError.appleAccountUnavailable }
+            if let existing, existing.ownerFingerprint != ownerFingerprint { throw ICloudRenewalError.accountMismatch }
+
             let publicKey: Data
             if existing == nil {
                 publicKey = try await identity.preparePublicKey()
@@ -239,12 +248,12 @@ public actor ICloudDeviceRenewalClient {
             }
 
             var pending = ICloudRenewalEnrollment(deviceID: started.deviceId, apiToken: started.apiToken,
-                                                  state: .pendingEnrollment, lastRenewedAt: nil,
+                                                  ownerFingerprint: ownerFingerprint, state: .pendingEnrollment, lastRenewedAt: nil,
                                                   pendingExpiresAt: started.expiresAt)
             // Store the key-bound metadata before submitting finish. A lost
             // acknowledgement can be recovered by a fresh signed renewal.
             try await store.save(pending)
-            let token = try await freshToken(apiToken: pending.apiToken, expiresAt: started.expiresAt)
+            let token = try await freshToken(enrollment: pending, expiresAt: started.expiresAt)
             let signature = try await signed(purpose: "enroll", deviceID: pending.deviceID,
                                              challenge: started.challenge, webToken: token)
             try requireUnexpired(started.expiresAt)
@@ -275,7 +284,10 @@ public actor ICloudDeviceRenewalClient {
             guard enrolled.state != .revocationPending else { return enrolled.status }
             if enrolled.state == .enrolled, let renewedAt = enrolled.lastRenewedAt {
                 let elapsed = now().timeIntervalSince(renewedAt)
-                if elapsed >= 0, elapsed < minimumInterval { return enrolled.status }
+                if elapsed >= 0, elapsed < minimumInterval {
+                    try await requireCurrentOwner(enrolled)
+                    return enrolled.status
+                }
             }
             return try await renewStored()
         }
@@ -314,6 +326,7 @@ public actor ICloudDeviceRenewalClient {
     private func renewStored() async throws -> ICloudRenewalStatus {
         guard var enrolled = try await storedEnrollment() else { throw ICloudRenewalError.enrollmentRequired }
         guard enrolled.state != .revocationPending else { throw ICloudRenewalError.revocationPending }
+        try await requireCurrentOwner(enrolled)
         let challenge: Challenge
         do {
             challenge = try await fetchChallenge(deviceID: enrolled.deviceID, purpose: "renew")
@@ -325,7 +338,7 @@ public actor ICloudDeviceRenewalClient {
             throw ICloudRenewalError.deviceNotAuthorized
         }
         _ = try await identity.existingPublicKey()
-        let token = try await freshToken(apiToken: enrolled.apiToken, expiresAt: challenge.expiresAt)
+        let token = try await freshToken(enrollment: enrolled, expiresAt: challenge.expiresAt)
         let signature = try await signed(purpose: "renew", deviceID: enrolled.deviceID,
                                          challenge: challenge.challenge, webToken: token)
         try requireUnexpired(challenge.expiresAt)
@@ -370,9 +383,17 @@ public actor ICloudDeviceRenewalClient {
         return response
     }
 
-    private func freshToken(apiToken: String, expiresAt: Date) async throws -> String {
+    private func requireCurrentOwner(_ enrollment: ICloudRenewalEnrollment) async throws {
+        guard try await tokenProvider.currentOwnerFingerprint() == enrollment.ownerFingerprint else {
+            throw ICloudRenewalError.accountMismatch
+        }
+        try Task.checkCancellation()
+    }
+
+    private func freshToken(enrollment: ICloudRenewalEnrollment, expiresAt: Date) async throws -> String {
         try requireUnexpired(expiresAt)
-        let token = try await tokenProvider.fetchWebToken(apiToken: apiToken)
+        let token = try await tokenProvider.fetchWebToken(apiToken: enrollment.apiToken,
+                                                          expectedOwnerFingerprint: enrollment.ownerFingerprint)
         try Task.checkCancellation()
         try requireUnexpired(expiresAt)
         guard !token.isEmpty, token.utf16.count <= 8192 else { throw ICloudRenewalError.appleAuthorizationRequired }
@@ -438,8 +459,15 @@ public final class ICloudDeviceRenewalController {
     public private(set) var isBusy = false
     public private(set) var lastError: ICloudRenewalError?
     private let client: ICloudDeviceRenewalClient
+    @ObservationIgnored private var activeOperation: Task<ICloudRenewalStatus, any Error>?
 
     public init(product: ICloudRenewalProduct) { client = ICloudDeviceRenewalClient(product: product) }
+    init(client: ICloudDeviceRenewalClient) { self.client = client }
+
+    /// Call when the app leaves the active scene or loses its local account
+    /// authorization. An interrupted operation retains its durable recovery
+    /// state, and no new token will be sent after cancellation is observed.
+    public func cancelCurrentOperation() { activeOperation?.cancel() }
 
     public func refreshStatus() async {
         guard !isBusy else { return }
@@ -451,28 +479,37 @@ public final class ICloudDeviceRenewalController {
 
     @discardableResult
     public func enroll(ticket: String, name: String, confirmed: Bool) async -> Bool {
-        await perform { try await client.enroll(ticket: ticket, name: name, confirmed: confirmed) }
+        await perform { [client] in try await client.enroll(ticket: ticket, name: name, confirmed: confirmed) }
     }
 
     @discardableResult
-    public func renew() async -> Bool { await perform { try await client.renew() } }
+    public func renew() async -> Bool { await perform { [client] in try await client.renew() } }
 
     @discardableResult
     public func renewIfNeeded(minimumInterval: TimeInterval = 300) async -> Bool {
-        await perform { try await client.renewIfNeeded(minimumInterval: minimumInterval) }
+        await perform { [client] in try await client.renewIfNeeded(minimumInterval: minimumInterval) }
     }
 
     @discardableResult
     public func revoke(confirmed: Bool) async -> Bool {
-        await perform { try await client.revoke(confirmed: confirmed) }
+        await perform { [client] in try await client.revoke(confirmed: confirmed) }
     }
 
-    private func perform(_ operation: () async throws -> ICloudRenewalStatus) async -> Bool {
+    private func perform(_ operation: @escaping @MainActor @Sendable () async throws -> ICloudRenewalStatus) async -> Bool {
         guard !isBusy else { return false }
         isBusy = true
-        defer { isBusy = false }
+        let task = Task { try await operation() }
+        activeOperation = task
+        defer {
+            activeOperation = nil
+            isBusy = false
+        }
         do {
-            status = try await operation()
+            status = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
             lastError = nil
             return true
         } catch {

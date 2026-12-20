@@ -49,6 +49,8 @@ await renewal.enroll(ticket: ticket, name: "Calorie iPhone", confirmed: true)
 // Invoke on the active scene only, after checking the app's journal/account
 // binding. The client does not start a timer or a background task.
 await renewal.renewIfNeeded(minimumInterval: 900)
+// When that scene becomes inactive or the app's account access changes:
+renewal.cancelCurrentOperation()
 
 // After explicit local confirmation:
 await renewal.revoke(confirmed: true)
@@ -62,7 +64,9 @@ a status or throwing a sanitized error.
 The device identity is a P-256 key backed by Secure Enclave when available, with
 a device-only Keychain fallback on hardware without it. The enrollment metadata
 and dedicated API identifier stay in non-synchronizing device-only Keychain
-items. Each challenge obtains a fresh Apple web authentication token from the
+items. A fingerprint of the native Apple owner is bound to the enrollment and
+checked on foreground renewal attempts, including before and after obtaining
+a token. Each challenge obtains a fresh Apple web authentication token from the
 private CloudKit database and sends it only to the product's fixed companion.
 Tickets, challenges and web tokens are never saved by the client. Signed
 messages use the shared device-renewal protocol and P-256 raw signatures.

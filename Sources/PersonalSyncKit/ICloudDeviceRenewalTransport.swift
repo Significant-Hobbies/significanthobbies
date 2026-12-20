@@ -1,5 +1,6 @@
 #if os(iOS) || os(macOS)
 import CloudKit
+import CryptoKit
 import Foundation
 
 /// A redirect must never resend an Apple web token or enrollment ticket to a
@@ -101,15 +102,18 @@ struct ICloudRenewalCloudKitTokenProvider: ICloudRenewalTokenProvider {
 
     init(product: ICloudRenewalProduct) { self.product = product }
 
-    func fetchWebToken(apiToken: String) async throws -> String {
-        guard ICloudRenewalWire.validAPIIdentifier(apiToken) else { throw ICloudRenewalError.invalidResponse }
+    func currentOwnerFingerprint() async throws -> String {
         let container = CKContainer(identifier: product.containerIdentifier)
-        let owner: CKRecord.ID
-        do {
-            guard try await container.accountStatus() == .available else { throw ICloudRenewalError.appleAccountUnavailable }
-            owner = try await container.userRecordID()
-        } catch let error as ICloudRenewalError { throw error }
-        catch { throw ICloudRenewalError.appleAccountUnavailable }
+        return Self.fingerprint(try await owner(in: container))
+    }
+
+    func fetchWebToken(apiToken: String, expectedOwnerFingerprint: String) async throws -> String {
+        guard ICloudRenewalWire.validAPIIdentifier(apiToken), ICloudRenewalWire.isHexID(expectedOwnerFingerprint) else {
+            throw ICloudRenewalError.invalidResponse
+        }
+        let container = CKContainer(identifier: product.containerIdentifier)
+        let initialOwner = try await owner(in: container)
+        guard Self.fingerprint(initialOwner) == expectedOwnerFingerprint else { throw ICloudRenewalError.accountMismatch }
 
         try Task.checkCancellation()
         let operation = CKFetchWebAuthTokenOperation(apiToken: apiToken)
@@ -131,13 +135,21 @@ struct ICloudRenewalCloudKitTokenProvider: ICloudRenewalTokenProvider {
             request.cancel()
         }
         try Task.checkCancellation()
-        do {
-            guard try await container.accountStatus() == .available,
-                  try await container.userRecordID() == owner else { throw ICloudRenewalError.accountMismatch }
-        } catch let error as ICloudRenewalError { throw error }
-        catch { throw ICloudRenewalError.appleAccountUnavailable }
+        guard try await owner(in: container) == initialOwner else { throw ICloudRenewalError.accountMismatch }
         try Task.checkCancellation()
         return token
+    }
+
+    private func owner(in container: CKContainer) async throws -> CKRecord.ID {
+        do {
+            guard try await container.accountStatus() == .available else { throw ICloudRenewalError.appleAccountUnavailable }
+            return try await container.userRecordID()
+        } catch let error as ICloudRenewalError { throw error }
+        catch { throw ICloudRenewalError.appleAccountUnavailable }
+    }
+
+    private static func fingerprint(_ owner: CKRecord.ID) -> String {
+        SHA256.hash(data: Data(owner.recordName.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }
 
