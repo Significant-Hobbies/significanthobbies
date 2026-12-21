@@ -99,6 +99,7 @@ final class ICloudRenewalHTTPTransport: ICloudRenewalTransport {
         case "reconnect_required": .appleAuthorizationRequired
         case "browser_pairing_required" where status == 403: .browserPairingRequired
         case "execution_job_expired" where status == 410: .executionJobExpired
+        case "execution_result_rejected" where status == 422: .executionResultRejected
         case "device_limit": .deviceLimit
         case "invalid_input": .invalidResponse
         case "upstream_error", "unavailable": .serviceUnavailable

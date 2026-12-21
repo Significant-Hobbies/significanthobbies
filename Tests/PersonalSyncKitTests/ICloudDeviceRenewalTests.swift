@@ -661,6 +661,9 @@ struct ICloudDeviceRenewalTests {
         let expiryError = Data("{\"error\":{\"code\":\"execution_job_expired\"}}".utf8)
         #expect(ICloudRenewalHTTPTransport.serverError(expiryError, status: 410) == .executionJobExpired)
         #expect(ICloudRenewalHTTPTransport.serverError(expiryError, status: 500) != .executionJobExpired)
+        let resultError = Data("{\"error\":{\"code\":\"execution_result_rejected\"}}".utf8)
+        #expect(ICloudRenewalHTTPTransport.serverError(resultError, status: 422) == .executionResultRejected)
+        #expect(ICloudRenewalHTTPTransport.serverError(resultError, status: 500) != .executionResultRejected)
         #expect(ICloudRenewalHTTPTransport.serverError(Data("unavailable".utf8), status: 503) == .serviceUnavailable)
         #expect(ICloudRenewalHTTPTransport.serverError(Data("throttled".utf8), status: 429) == .busy)
         #expect(ICloudRenewalCloudKitTokenProvider.ownerLookupError(NSError(domain: CKErrorDomain, code: CKError.Code.networkFailure.rawValue)) == .networkUnavailable)
@@ -676,6 +679,17 @@ private actor ExecutionReceiptFixture: ICloudExecutionReceiptStore {
     func load() -> ICloudExecutionReservation? { reservation }
     func save(_ value: ICloudExecutionReservation) { reservation = value }
     func delete() { reservation = nil }
+}
+
+private struct OwnerChangingExecutionTransport: ICloudRenewalTransport {
+    let base: RenewalTransportFixture
+    let token: RenewalTokenFixture
+
+    func post(_ endpoint: ICloudRenewalEndpoint, body: Data) async throws -> Data {
+        let result = try await base.post(endpoint, body: body)
+        if endpoint == .executionPoll { await token.switchOwner(String(repeating: "e", count: 64)) }
+        return result
+    }
 }
 
 @MainActor private final class ExecutionCallCounter {
@@ -716,7 +730,7 @@ struct ICloudDeviceExecutionTests {
 
     private var accepted: RenewalTransportFixture.Step { .init(.executionComplete, "{\"accepted\":true}") }
 
-    private func client(transport: RenewalTransportFixture, token: RenewalTokenFixture = .init([]),
+    private func client(transport: any ICloudRenewalTransport, token: RenewalTokenFixture = .init([]),
                         identity: RenewalIdentityFixture = .init(existing: true), store: RenewalStoreFixture, receipts: ExecutionReceiptFixture)
         -> ICloudDeviceExecutionClient {
         .init(product: .calorie, transport: transport, tokenProvider: token, identity: identity, store: store, receipts: receipts)
@@ -779,6 +793,12 @@ struct ICloudDeviceExecutionTests {
         let execute: @MainActor @Sendable (ICloudExecutionJob) async -> ICloudExecutionOutcome = { request in
             counter.count += 1
             #expect(request.jobId == job)
+            #expect(request.verifiedOwnerFingerprint == fixtureOwnerFingerprint)
+            #expect(request.expiresAt > Date())
+            #expect(request.expiresAt.timeIntervalSinceNow <= 241)
+            if let encoded = try? JSONEncoder().encode(request) {
+                #expect(!String(decoding: encoded, as: UTF8.self).contains(fixtureOwnerFingerprint))
+            }
             #expect(await receipts.load()?.jobId == job)
             #expect(await receipts.load()?.outcome == nil)
             return .init(state: .applied, resultJSON: "{\"committed\":true}")
@@ -913,6 +933,73 @@ struct ICloudDeviceExecutionTests {
         let call = try #require(await transport.calls.last)
         #expect(call.body.count <= 32_768)
         #expect(try outcome(call) == .init(state: .indeterminate, errorCode: "result_too_large"))
+    }
+
+    @Test("A definitive rejected product receipt is replaced once without repeating the native operation", arguments: [false, true])
+    @MainActor func rejectedReceipt(secondRejection: Bool) async throws {
+        let receipts = ExecutionReceiptFixture()
+        let rejected = RenewalTransportFixture.Step(.executionComplete, error: .executionResultRejected)
+        let transport = RenewalTransportFixture([challengeStep, pollStep(), challengeStep, rejected,
+                                                 challengeStep, secondRejection ? rejected : accepted, challengeStep, emptyPoll])
+        let subject = client(transport: transport, store: .init(enrolled), receipts: receipts)
+        let counter = ExecutionCallCounter()
+        let execute: @MainActor @Sendable (ICloudExecutionJob) async -> ICloudExecutionOutcome = { _ in
+            counter.count += 1
+            return .init(state: .applied, resultJSON: "{}")
+        }
+        if secondRejection {
+            await #expect(throws: ICloudRenewalError.executionResultRejected) { _ = try await subject.poll(capabilities: [tool], execute: execute) }
+        } else { _ = try await subject.poll(capabilities: [tool], execute: execute) }
+        #expect(await receipts.load() == nil)
+        _ = try await subject.poll(capabilities: [tool], execute: execute)
+        #expect(counter.count == 1)
+        let completions = await transport.calls.filter { $0.endpoint == .executionComplete }
+        #expect(completions.count == 2)
+        #expect(try outcome(completions[0]).state == .applied)
+        #expect(try outcome(completions[1]) == .init(state: .indeterminate, errorCode: "result_rejected"))
+    }
+
+    @Test("An owner switch before calling product code records a definite rejection")
+    func beforeExecutionOwnerChange() async throws {
+        let token = RenewalTokenFixture([])
+        let receipts = ExecutionReceiptFixture()
+        let transport = RenewalTransportFixture([challengeStep, pollStep()])
+        let subject = client(transport: OwnerChangingExecutionTransport(base: transport, token: token),
+                             token: token, store: .init(enrolled), receipts: receipts)
+        await #expect(throws: ICloudRenewalError.accountMismatch) {
+            _ = try await subject.poll(capabilities: [tool]) { _ in
+                Issue.record("Changed owner reached native execution")
+                return .init(state: .applied, resultJSON: "{}")
+            }
+        }
+        #expect(await receipts.load()?.outcome == .init(state: .rejected, errorCode: "account_mismatch"))
+        #expect(await transport.calls.count == 2)
+    }
+
+    @Test("Revoking delivers a pending exact result before removing the remote device")
+    func revokePendingReceipt() async throws {
+        let receipts = ExecutionReceiptFixture(.init(deviceID: device, jobId: job, claimId: claim,
+                                                       outcome: .init(state: .applied, resultJSON: "{}")))
+        let transport = RenewalTransportFixture([challengeStep, accepted, challengeStep, .init(.executionRevoke, "{\"revoked\":true}")])
+        let subject = client(transport: transport, store: .init(enrolled), receipts: receipts)
+        #expect(try await subject.revoke(confirmed: true).state == .notEnrolled)
+        #expect(await transport.calls.map(\.endpoint) == [.executionChallenge, .executionComplete, .executionChallenge, .executionRevoke])
+        #expect(await receipts.load() == nil)
+    }
+
+    @Test("Independent app processes share an exclusive per-product receipt lock")
+    func processLock() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let firstLock = ICloudExecutionProcessLock(directory: directory)
+        let secondLock = ICloudExecutionProcessLock(directory: directory)
+        let first = try firstLock.acquire(product: .calorie)
+        defer { ICloudExecutionProcessLock.release(first) }
+        #expect(throws: ICloudRenewalError.operationInProgress) { _ = try secondLock.acquire(product: .calorie) }
+        let otherProduct = try secondLock.acquire(product: .anchor)
+        ICloudExecutionProcessLock.release(otherProduct)
+        let otherProductAgain = try firstLock.acquire(product: .anchor)
+        ICloudExecutionProcessLock.release(otherProductAgain)
     }
 }
 #endif

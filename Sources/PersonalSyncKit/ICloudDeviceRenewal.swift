@@ -60,6 +60,7 @@ public enum ICloudRenewalError: LocalizedError, Equatable, Sendable {
     case deviceLimit
     case challengeExpired
     case executionJobExpired
+    case executionResultRejected
     case busy
     case serviceUnavailable
     case networkUnavailable
@@ -87,6 +88,7 @@ public enum ICloudRenewalError: LocalizedError, Equatable, Sendable {
         case .deviceLimit: "The connected account has reached its enrolled-device limit."
         case .challengeExpired: "The device challenge expired. Try again."
         case .executionJobExpired: "The device request and its receipt have expired."
+        case .executionResultRejected: "The connection service could not accept the device's result. Check the operation before retrying."
         case .busy: "The iCloud connection is busy. Try again shortly."
         case .serviceUnavailable: "The iCloud connection service is unavailable."
         case .networkUnavailable: "The iCloud connection could not be reached. Try again."

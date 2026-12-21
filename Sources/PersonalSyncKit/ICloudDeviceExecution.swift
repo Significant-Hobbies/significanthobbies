@@ -1,5 +1,6 @@
 #if os(iOS) || os(macOS)
 import CryptoKit
+import Darwin
 import Foundation
 import Observation
 
@@ -10,14 +11,23 @@ public struct ICloudExecutionJob: Codable, Equatable, Sendable {
     public let claimId: String
     public let tool: String
     public let argsJSON: String
+    /// Deadline relative to the device clock when delivered to product code.
+    /// Check it again immediately before an otherwise authorized mutation.
     public let expiresAt: Date
+    /// Set only by the local SDK after it verifies the enrolled owner. This
+    /// property is excluded from the wire representation and never reported.
+    public private(set) var verifiedOwnerFingerprint: String? = nil
 
-    public init(jobId: String, claimId: String, tool: String, argsJSON: String, expiresAt: Date) {
+    private enum CodingKeys: String, CodingKey { case jobId, claimId, tool, argsJSON, expiresAt }
+
+    public init(jobId: String, claimId: String, tool: String, argsJSON: String, expiresAt: Date,
+                verifiedOwnerFingerprint: String? = nil) {
         self.jobId = jobId
         self.claimId = claimId
         self.tool = tool
         self.argsJSON = argsJSON
         self.expiresAt = expiresAt
+        self.verifiedOwnerFingerprint = verifiedOwnerFingerprint
     }
 }
 
@@ -72,6 +82,32 @@ protocol ICloudExecutionReceiptStore: Sendable {
     func delete() async throws
 }
 
+/// macOS can launch multiple instances of an app. Each shares its device
+/// Keychain items; protect the one-claim receipt slot across app processes as
+/// well as across controllers within one process. The lock contains no data.
+struct ICloudExecutionProcessLock: Sendable {
+    var directory: URL? = nil
+
+    func acquire(product: ICloudRenewalProduct) throws -> Int32 {
+        let root = try directory ?? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                            appropriateFor: nil, create: true)
+            .appending(path: "PersonalSyncKitDeviceExecution", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let file = root.appending(path: product.rawValue + ".lock")
+        let descriptor = Darwin.open(file.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { throw ICloudRenewalError.secureStorageUnavailable }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            let busy = errno == EWOULDBLOCK || errno == EAGAIN
+            _ = Darwin.close(descriptor)
+            throw busy ? ICloudRenewalError.operationInProgress : ICloudRenewalError.secureStorageUnavailable
+        }
+        return descriptor
+    }
+
+    static func release(_ descriptor: Int32) { _ = Darwin.close(descriptor) }
+}
+
 enum ICloudExecutionWire {
     // Keep the envelope below the existing 32 KiB HTTP transport cap even
     // after JSON escaping. The companion enforces the same object limits.
@@ -114,6 +150,7 @@ actor ICloudDeviceExecutionClient {
     private let store: any ICloudRenewalStateStore
     private let receipts: any ICloudExecutionReceiptStore
     private let gate: ICloudRenewalOperationGate
+    private let processLock: ICloudExecutionProcessLock?
     private let now: @Sendable () -> Date
 
     init(product: ICloudRenewalProduct) {
@@ -124,6 +161,7 @@ actor ICloudDeviceExecutionClient {
         store = ICloudRenewalKeychainStateStore(product: product, namespace: "icloud-execution")
         receipts = ICloudExecutionKeychainReceiptStore(product: product)
         gate = .execution
+        processLock = ICloudExecutionProcessLock()
         now = { Date() }
     }
 
@@ -139,6 +177,7 @@ actor ICloudDeviceExecutionClient {
         self.receipts = receipts
         self.now = now
         gate = ICloudRenewalOperationGate()
+        processLock = nil
     }
 
     func status() async throws -> ICloudRenewalStatus {
@@ -234,13 +273,22 @@ actor ICloudDeviceExecutionClient {
             try await receipts.save(reservation)
             if !capabilities.contains(job.tool) {
                 reservation.outcome = .init(state: .rejected, errorCode: "unsupported_tool")
-            } else if expiry == nil {
-                reservation.outcome = .init(state: .rejected, errorCode: "job_expired")
-            } else {
-                try await requireOwner(device)
-                try expiry?.check()
-                let outcome = await execute(job)
+            } else if let expiry {
+                do {
+                    try await requireOwner(device)
+                    try expiry.check()
+                } catch {
+                    reservation.outcome = .init(state: .rejected, errorCode: preExecutionError(error))
+                    try await receipts.save(reservation)
+                    throw error
+                }
+                let localJob = ICloudExecutionJob(jobId: job.jobId, claimId: job.claimId, tool: job.tool,
+                                                  argsJSON: job.argsJSON, expiresAt: expiry.localExpiry,
+                                                  verifiedOwnerFingerprint: device.ownerFingerprint)
+                let outcome = await execute(localJob)
                 reservation.outcome = try boundedOutcome(outcome, reservation: reservation)
+            } else {
+                reservation.outcome = .init(state: .rejected, errorCode: "job_expired")
             }
             // Preserve the exact outcome even if cancellation happened inside
             // the native operation. Never retry product code to recover it.
@@ -257,6 +305,10 @@ actor ICloudDeviceExecutionClient {
             guard var device = try await enrollment() else { return .notEnrolled }
             device.state = .revocationPending
             try await store.save(device)
+            // Local consent is disabled first. If the original owner remains
+            // available, try to deliver any already committed receipt before
+            // revoking the remote identity. Failure never prevents revocation.
+            try? await flushReceipt(device)
             do {
                 let response: Revoked = try await signedRequest(.executionRevoke, purpose: "revoke", device: device, payload: "{}")
                 guard response.revoked else { throw ICloudRenewalError.invalidResponse }
@@ -281,6 +333,32 @@ actor ICloudDeviceExecutionClient {
         }
         guard let outcome = reservation.outcome else { throw ICloudRenewalError.secureStorageUnavailable }
         try await requireOwner(device)
+        do {
+            try await deliverReceipt(outcome, reservation: reservation, device: device)
+        } catch ICloudRenewalError.executionResultRejected {
+            // The companion explicitly rejected this exact signed claim's
+            // result. Replace it once with a conservative unconfirmed result,
+            // never run the native operation again to manufacture new data.
+            if outcome.state != .indeterminate || outcome.errorCode != "result_rejected" {
+                let fallback = ICloudExecutionOutcome(state: .indeterminate, errorCode: "result_rejected")
+                reservation.outcome = fallback
+                try await receipts.save(reservation)
+                do {
+                    try await deliverReceipt(fallback, reservation: reservation, device: device)
+                } catch ICloudRenewalError.executionResultRejected {
+                    try await receipts.delete()
+                    throw ICloudRenewalError.executionResultRejected
+                }
+            } else {
+                try await receipts.delete()
+                throw ICloudRenewalError.executionResultRejected
+            }
+        }
+        try await receipts.delete()
+    }
+
+    private func deliverReceipt(_ outcome: ICloudExecutionOutcome, reservation: ICloudExecutionReservation,
+                                device: ICloudRenewalEnrollment) async throws {
         let payload = try completionPayload(outcome, reservation: reservation)
         do {
             let reply: Accepted = try await signedRequest(.executionComplete, purpose: "complete", device: device, payload: payload)
@@ -290,7 +368,15 @@ actor ICloudDeviceExecutionClient {
             // The companion never reassigns expired claims. Drop the local
             // receipt so a long offline period cannot block future requests.
         }
-        try await receipts.delete()
+    }
+
+    private func preExecutionError(_ error: Error) -> String {
+        switch ICloudRenewalError.sanitized(error) {
+        case .accountMismatch: "account_mismatch"
+        case .challengeExpired: "job_expired"
+        case .cancelled: "cancelled"
+        default: "owner_unavailable"
+        }
     }
 
     private func completionPayload(_ outcome: ICloudExecutionOutcome, reservation: ICloudExecutionReservation) throws -> String {
@@ -372,7 +458,14 @@ actor ICloudDeviceExecutionClient {
         try await gate.acquire(product)
         do {
             try Task.checkCancellation()
-            let status = try await operation()
+            let status: ICloudRenewalStatus
+            if let processLock {
+                let descriptor = try processLock.acquire(product: product)
+                defer { ICloudExecutionProcessLock.release(descriptor) }
+                status = try await operation()
+            } else {
+                status = try await operation()
+            }
             await gate.release(product)
             return status
         } catch {
