@@ -653,12 +653,266 @@ struct ICloudDeviceRenewalTests {
         #expect(ICloudRenewalHTTPTransport.serverError(rawError, status: 403) == .deviceNotAuthorized)
         #expect(ICloudRenewalHTTPTransport.serverError(rawError, status: 500) != .deviceNotAuthorized)
         #expect(!ICloudRenewalHTTPTransport.serverError(rawError, status: 403).localizedDescription.contains("secret-fixture"))
+        let browserError = Data("{\"error\":{\"code\":\"browser_pairing_required\",\"message\":\"secret-fixture\"}}".utf8)
+        #expect(ICloudRenewalHTTPTransport.serverError(browserError, status: 403) == .browserPairingRequired)
+        #expect(ICloudRenewalHTTPTransport.serverError(browserError, status: 500) != .browserPairingRequired)
+        #expect(ICloudRenewalHTTPTransport.serverError(browserError, status: 403).localizedDescription.contains("browser"))
+        #expect(!ICloudRenewalHTTPTransport.serverError(browserError, status: 403).localizedDescription.contains("secret-fixture"))
+        let expiryError = Data("{\"error\":{\"code\":\"execution_job_expired\"}}".utf8)
+        #expect(ICloudRenewalHTTPTransport.serverError(expiryError, status: 410) == .executionJobExpired)
+        #expect(ICloudRenewalHTTPTransport.serverError(expiryError, status: 500) != .executionJobExpired)
         #expect(ICloudRenewalHTTPTransport.serverError(Data("unavailable".utf8), status: 503) == .serviceUnavailable)
         #expect(ICloudRenewalHTTPTransport.serverError(Data("throttled".utf8), status: 429) == .busy)
         #expect(ICloudRenewalCloudKitTokenProvider.ownerLookupError(NSError(domain: CKErrorDomain, code: CKError.Code.networkFailure.rawValue)) == .networkUnavailable)
         #expect(ICloudRenewalCloudKitTokenProvider.ownerLookupError(NSError(domain: CKErrorDomain, code: CKError.Code.notAuthenticated.rawValue)) == .appleAccountUnavailable)
         #expect(ICloudRenewalCloudKitTokenProvider.ownerLookupError(NSError(domain: CKErrorDomain, code: CKError.Code.operationCancelled.rawValue)) == .cancelled)
         #expect(ICloudRenewalCloudKitTokenProvider.ownerLookupError(CancellationError()) == .cancelled)
+    }
+}
+
+private actor ExecutionReceiptFixture: ICloudExecutionReceiptStore {
+    private var reservation: ICloudExecutionReservation?
+    init(_ reservation: ICloudExecutionReservation? = nil) { self.reservation = reservation }
+    func load() -> ICloudExecutionReservation? { reservation }
+    func save(_ value: ICloudExecutionReservation) { reservation = value }
+    func delete() { reservation = nil }
+}
+
+@MainActor private final class ExecutionCallCounter {
+    var count = 0
+}
+
+@Suite("Private iCloud device execution")
+struct ICloudDeviceExecutionTests {
+    private let device = String(repeating: "1", count: 64)
+    private let job = String(repeating: "2", count: 64)
+    private let claim = String(repeating: "3", count: 64)
+    private let ticket = String(repeating: "4", count: 64)
+    private let challenge = String(repeating: "5", count: 64)
+    private let tool = "log_saved_food"
+    private let serverNow = "2026-12-21T06:00:00.000Z"
+    private let expires = "2026-12-21T06:04:00.000Z"
+
+    private var enrolled: ICloudRenewalEnrollment {
+        .init(deviceID: device, apiToken: "fixture-public-api", ownerFingerprint: fixtureOwnerFingerprint,
+              state: .enrolled, lastRenewedAt: nil)
+    }
+
+    private var challengeStep: RenewalTransportFixture.Step {
+        .init(.executionChallenge, """
+            {"challenge":"\(challenge)","expiresAt":"\(expires)","serverNow":"\(serverNow)"}
+            """)
+    }
+
+    private func pollStep(tool name: String? = nil, expiry: String? = nil) -> RenewalTransportFixture.Step {
+        .init(.executionPoll, """
+            {"serverNow":"\(serverNow)","job":{"jobId":"\(job)","claimId":"\(claim)","tool":"\(name ?? tool)","argsJSON":"{}","expiresAt":"\(expiry ?? expires)"}}
+            """)
+    }
+
+    private var emptyPoll: RenewalTransportFixture.Step {
+        .init(.executionPoll, "{\"serverNow\":\"\(serverNow)\",\"job\":null}")
+    }
+
+    private var accepted: RenewalTransportFixture.Step { .init(.executionComplete, "{\"accepted\":true}") }
+
+    private func client(transport: RenewalTransportFixture, token: RenewalTokenFixture = .init([]),
+                        identity: RenewalIdentityFixture = .init(existing: true), store: RenewalStoreFixture, receipts: ExecutionReceiptFixture)
+        -> ICloudDeviceExecutionClient {
+        .init(product: .calorie, transport: transport, tokenProvider: token, identity: identity, store: store, receipts: receipts)
+    }
+
+    private func body(_ call: RenewalTransportFixture.Call) throws -> [String: Any] {
+        try #require(JSONSerialization.jsonObject(with: call.body) as? [String: Any])
+    }
+
+    private func outcome(_ call: RenewalTransportFixture.Call) throws -> ICloudExecutionOutcome {
+        let payload = try #require(try body(call)["payload"] as? String)
+        let completion = try #require(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
+        #expect(completion["jobId"] as? String == job)
+        #expect(completion["claimId"] as? String == claim)
+        return try JSONDecoder().decode(ICloudExecutionOutcome.self, from: Data(try #require(completion["resultJSON"] as? String).utf8))
+    }
+
+    @Test("Enrollment is separately signed, confirmed and stores no Apple web token")
+    func enrollment() async throws {
+        let transport = RenewalTransportFixture([
+            .init(.executionEnrollStart, """
+                {"deviceId":"\(device)","challenge":"\(challenge)","expiresAt":"\(expires)","serverNow":"\(serverNow)","apiToken":"fixture-public-api"}
+                """),
+            .init(.executionEnrollFinish, "{\"deviceId\":\"\(device)\",\"renewedAt\":\"\(serverNow)\"}")
+        ])
+        let token = RenewalTokenFixture(["single-use-test-web-token"])
+        let identity = RenewalIdentityFixture()
+        let store = RenewalStoreFixture()
+        let subject = client(transport: transport, token: token, identity: identity, store: store, receipts: .init())
+        await #expect(throws: ICloudRenewalError.confirmationRequired) {
+            _ = try await subject.enroll(ticket: ticket, name: "Test iPhone", confirmed: false)
+        }
+        #expect(await transport.calls.isEmpty)
+        #expect(try await subject.enroll(ticket: ticket, name: "Test iPhone", confirmed: true).state == .enrolled)
+        let calls = await transport.calls
+        let finish = try body(try #require(calls.last))
+        let encodedSignature = try #require(finish["signature"] as? String)
+        let signatureData = try #require(Data(base64Encoded: encodedSignature.replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/") + "=="))
+        let publicKey = try P256.Signing.PublicKey(x963Representation: await identity.existingPublicKey())
+        let signature = try P256.Signing.ECDSASignature(rawRepresentation: signatureData)
+        let signed = ICloudExecutionWire.signedMessage(product: .calorie, purpose: "enroll", deviceID: device, challenge: challenge,
+                                                      payload: "single-use-test-web-token")
+        #expect(publicKey.isValidSignature(signature, for: signed))
+        #expect(!publicKey.isValidSignature(signature, for: ICloudRenewalWire.signedMessage(product: .calorie, purpose: "enroll",
+                                                                                           deviceID: device, challenge: challenge,
+                                                                                           webToken: "single-use-test-web-token")))
+        let stored = try JSONEncoder().encode(try #require(await store.load()))
+        #expect(!String(decoding: stored, as: UTF8.self).contains("single-use-test-web-token"))
+    }
+
+    @Test("A lost completion acknowledgement retries the exact receipt without running product code again")
+    @MainActor func retryReceipt() async throws {
+        let receipts = ExecutionReceiptFixture()
+        let transport = RenewalTransportFixture([challengeStep, pollStep(), challengeStep,
+                                                 .init(.executionComplete, error: .networkUnavailable),
+                                                 challengeStep, accepted, challengeStep, emptyPoll])
+        let subject = client(transport: transport, store: .init(enrolled), receipts: receipts)
+        let counter = ExecutionCallCounter()
+        let execute: @MainActor @Sendable (ICloudExecutionJob) async -> ICloudExecutionOutcome = { request in
+            counter.count += 1
+            #expect(request.jobId == job)
+            #expect(await receipts.load()?.jobId == job)
+            #expect(await receipts.load()?.outcome == nil)
+            return .init(state: .applied, resultJSON: "{\"committed\":true}")
+        }
+        await #expect(throws: ICloudRenewalError.networkUnavailable) { _ = try await subject.poll(capabilities: [tool], execute: execute) }
+        #expect(await receipts.load()?.outcome?.state == .applied)
+        #expect(try await subject.poll(capabilities: [tool], execute: execute).isEnrolled)
+        #expect(counter.count == 1)
+        #expect(await receipts.load() == nil)
+        let completions = await transport.calls.filter { $0.endpoint == .executionComplete }
+        #expect(completions.count == 2)
+        #expect(try body(completions[0])["payload"] as? String == body(completions[1])["payload"] as? String)
+        #expect(try outcome(completions[1]).state == .applied)
+    }
+
+    @Test("A recovered reservation returns indeterminate without re-executing")
+    func interruptedReservation() async throws {
+        let receipts = ExecutionReceiptFixture(.init(deviceID: device, jobId: job, claimId: claim))
+        let transport = RenewalTransportFixture([challengeStep, accepted, challengeStep, emptyPoll])
+        let subject = client(transport: transport, store: .init(enrolled), receipts: receipts)
+        _ = try await subject.poll(capabilities: [tool]) { _ in
+            Issue.record("Interrupted native operation must not run again")
+            return .init(state: .rejected, errorCode: "unexpected")
+        }
+        let completion = try #require(await transport.calls.first { $0.endpoint == .executionComplete })
+        #expect(try outcome(completion) == .init(state: .indeterminate, errorCode: "interrupted_execution"))
+        #expect(await receipts.load() == nil)
+    }
+
+    @Test("An exact expired receipt is discarded after server confirmation")
+    func expiredReceipt() async throws {
+        let receipts = ExecutionReceiptFixture(.init(deviceID: device, jobId: job, claimId: claim,
+                                                       outcome: .init(state: .applied, resultJSON: "{}")))
+        let transport = RenewalTransportFixture([challengeStep, .init(.executionComplete, error: .executionJobExpired), challengeStep, emptyPoll])
+        let subject = client(transport: transport, store: .init(enrolled), receipts: receipts)
+        _ = try await subject.poll(capabilities: [tool]) { _ in .init(state: .rejected, errorCode: "unexpected") }
+        #expect(await receipts.load() == nil)
+    }
+
+    @Test("Owner mismatch blocks requests and a switched owner cannot receive a prior outcome")
+    func ownerBinding() async throws {
+        let token = RenewalTokenFixture([])
+        let receipts = ExecutionReceiptFixture()
+        let transport = RenewalTransportFixture([challengeStep, pollStep(), challengeStep, accepted, challengeStep, emptyPoll])
+        let subject = client(transport: transport, token: token, store: .init(enrolled), receipts: receipts)
+        await token.switchOwner(String(repeating: "e", count: 64))
+        await #expect(throws: ICloudRenewalError.accountMismatch) {
+            _ = try await subject.poll(capabilities: [tool]) { _ in .init(state: .applied, resultJSON: "{}") }
+        }
+        #expect(await transport.calls.isEmpty)
+        await token.switchOwner(fixtureOwnerFingerprint)
+        await #expect(throws: ICloudRenewalError.accountMismatch) {
+            _ = try await subject.poll(capabilities: [tool]) { _ in
+                await token.switchOwner(String(repeating: "e", count: 64))
+                return .init(state: .applied, resultJSON: "{\"committed\":true}")
+            }
+        }
+        #expect(await transport.calls.filter { $0.endpoint == .executionComplete }.isEmpty)
+        #expect(await receipts.load()?.outcome?.state == .applied)
+        await token.switchOwner(fixtureOwnerFingerprint)
+        _ = try await subject.poll(capabilities: [tool]) { _ in .init(state: .rejected, errorCode: "unexpected") }
+        #expect(await receipts.load() == nil)
+    }
+
+    @Test("Unsupported or expired requests are rejected before native execution", arguments: ["unsupported", "expired"])
+    func rejectedBeforeExecution(_ reason: String) async throws {
+        let requestedTool = reason == "unsupported" ? "create_journal_record" : tool
+        let transport = RenewalTransportFixture([challengeStep, pollStep(tool: requestedTool, expiry: reason == "expired" ? serverNow : expires),
+                                                 challengeStep, accepted])
+        let subject = client(transport: transport, store: .init(enrolled), receipts: .init())
+        _ = try await subject.poll(capabilities: [tool]) { _ in
+            Issue.record("Unsupported or expired request reached product code")
+            return .init(state: .rejected, errorCode: "unexpected")
+        }
+        let completion = try #require(await transport.calls.last)
+        #expect(try outcome(completion) == .init(state: .rejected, errorCode: reason == "expired" ? "job_expired" : "unsupported_tool"))
+    }
+
+    @Test("Revocation disables execution durably before network acknowledgement")
+    func revocation() async throws {
+        let store = RenewalStoreFixture(enrolled)
+        let receipts = ExecutionReceiptFixture()
+        let transport = RenewalTransportFixture([challengeStep, .init(.executionRevoke, error: .networkUnavailable),
+                                                 challengeStep, .init(.executionRevoke, "{\"revoked\":true}")])
+        let subject = client(transport: transport, store: store, receipts: receipts)
+        await #expect(throws: ICloudRenewalError.networkUnavailable) { _ = try await subject.revoke(confirmed: true) }
+        #expect(await store.load()?.state == .revocationPending)
+        #expect(try await subject.poll(capabilities: [tool]) { _ in .init(state: .rejected, errorCode: "unexpected") }.state == .revocationPending)
+        #expect(await transport.calls.count == 2)
+        #expect(try await subject.revoke(confirmed: true).state == .notEnrolled)
+        #expect(await store.load() == nil)
+    }
+
+    @Test("Unknown device authorization stops further claims and retains the local key until revocation")
+    func revokedDevice() async throws {
+        let store = RenewalStoreFixture(enrolled)
+        let identity = RenewalIdentityFixture(existing: true)
+        let transport = RenewalTransportFixture([.init(.executionChallenge, error: .deviceNotAuthorized)])
+        let subject = client(transport: transport, identity: identity, store: store, receipts: .init())
+        await #expect(throws: ICloudRenewalError.deviceNotAuthorized) {
+            _ = try await subject.poll(capabilities: [tool]) { _ in .init(state: .applied, resultJSON: "{}") }
+        }
+        #expect(await store.load()?.state == .revocationPending)
+        #expect(try await identity.existingPublicKey().count == 65)
+        _ = try await subject.poll(capabilities: [tool]) { _ in .init(state: .applied, resultJSON: "{}") }
+        #expect(await transport.calls.count == 1)
+    }
+
+    @Test("A signed poll recovers lost enrollment acknowledgement without fetching another Apple token")
+    func recoverEnrollment() async throws {
+        var pending = enrolled
+        pending.state = .pendingEnrollment
+        pending.pendingExpiresAt = Date().addingTimeInterval(60)
+        let token = RenewalTokenFixture([])
+        let transport = RenewalTransportFixture([challengeStep, emptyPoll])
+        let subject = client(transport: transport, token: token, store: .init(pending), receipts: .init())
+        #expect(try await subject.poll(capabilities: [tool]) { _ in .init(state: .rejected, errorCode: "unexpected") }.state == .enrolled)
+        #expect(await token.apiIdentifiers.isEmpty)
+        #expect(await transport.calls.map(\.endpoint) == [.executionChallenge, .executionPoll])
+    }
+
+    @Test("A deeply escaped result stays within the outer request bound")
+    func encodedResultBound() async throws {
+        let transport = RenewalTransportFixture([challengeStep, pollStep(), challengeStep, accepted])
+        let subject = client(transport: transport, store: .init(enrolled), receipts: .init())
+        // Raw result is under 12 KB, but multiple JSON string envelopes make
+        // the signed completion request too large to upload as-is.
+        let value = String(repeating: "\\", count: 5_900)
+        let result = String(decoding: try JSONEncoder().encode(["value": value]), as: UTF8.self)
+        #expect(result.utf8.count < ICloudExecutionWire.maxObjectBytes)
+        _ = try await subject.poll(capabilities: [tool]) { _ in .init(state: .applied, resultJSON: result) }
+        let call = try #require(await transport.calls.last)
+        #expect(call.body.count <= 32_768)
+        #expect(try outcome(call) == .init(state: .indeterminate, errorCode: "result_too_large"))
     }
 }
 #endif

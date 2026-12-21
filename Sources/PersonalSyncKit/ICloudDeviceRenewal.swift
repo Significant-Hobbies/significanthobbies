@@ -52,12 +52,14 @@ public enum ICloudRenewalError: LocalizedError, Equatable, Sendable {
     case secureIdentityUnavailable
     case appleAccountUnavailable
     case appleAuthorizationRequired
+    case browserPairingRequired
     case accountMismatch
     case invalidResponse
     case enrollmentExpired
     case deviceNotAuthorized
     case deviceLimit
     case challengeExpired
+    case executionJobExpired
     case busy
     case serviceUnavailable
     case networkUnavailable
@@ -77,12 +79,14 @@ public enum ICloudRenewalError: LocalizedError, Equatable, Sendable {
         case .secureIdentityUnavailable: "This device's signing identity is unavailable. Revoke this device from the connected assistant, then retry local revocation."
         case .appleAccountUnavailable: "Sign in to iCloud on this device and try again."
         case .appleAuthorizationRequired: "Apple could not renew the iCloud authorization. Try again while signed in."
+        case .browserPairingRequired: "Apple requires browser authorization for this private iCloud connection. Ask your connected assistant to connect iCloud in your browser."
         case .accountMismatch: "Use the Apple Account associated with this connected journal."
         case .invalidResponse: "The iCloud connection service returned an invalid response."
         case .enrollmentExpired: "The enrollment attempt expired or was consumed. Request a new ticket or recover a pending enrollment."
         case .deviceNotAuthorized: "This device is no longer authorized. Enroll it again."
         case .deviceLimit: "The connected account has reached its enrolled-device limit."
         case .challengeExpired: "The device challenge expired. Try again."
+        case .executionJobExpired: "The device request and its receipt have expired."
         case .busy: "The iCloud connection is busy. Try again shortly."
         case .serviceUnavailable: "The iCloud connection service is unavailable."
         case .networkUnavailable: "The iCloud connection could not be reached. Try again."
@@ -150,6 +154,12 @@ enum ICloudRenewalEndpoint: String, Sendable {
     case challenge = "/icloud/device/challenge"
     case renew = "/icloud/device/renew"
     case revoke = "/icloud/device/revoke"
+    case executionEnrollStart = "/icloud/execution/enroll/start"
+    case executionEnrollFinish = "/icloud/execution/enroll/finish"
+    case executionChallenge = "/icloud/execution/challenge"
+    case executionPoll = "/icloud/execution/poll"
+    case executionComplete = "/icloud/execution/complete"
+    case executionRevoke = "/icloud/execution/revoke"
 }
 
 protocol ICloudRenewalTransport: Sendable {
@@ -160,6 +170,7 @@ protocol ICloudRenewalTransport: Sendable {
 /// process, including actor reentrancy while the user switches app scenes.
 actor ICloudRenewalOperationGate {
     static let live = ICloudRenewalOperationGate()
+    static let execution = ICloudRenewalOperationGate()
     private var occupied: Set<ICloudRenewalProduct> = []
 
     func acquire(_ product: ICloudRenewalProduct) throws {
@@ -554,13 +565,14 @@ enum ICloudRenewalWire {
     }
 
     static func signedMessage(product: ICloudRenewalProduct, purpose: String, deviceID: String,
-                              challenge: String, webToken: String) -> Data {
+                              challenge: String, webToken: String,
+                              domain: String = "fleet-icloud-device-v1") -> Data {
         let hash = SHA256.hash(data: Data(webToken.utf8)).map { String(format: "%02x", $0) }.joined()
-        return Data(["fleet-icloud-device-v1", product.rawValue, purpose, deviceID, challenge, hash].joined(separator: "\n").utf8)
+        return Data([domain, product.rawValue, purpose, deviceID, challenge, hash].joined(separator: "\n").utf8)
     }
 }
 
-private extension Data {
+extension Data {
     var base64URL: String {
         base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
