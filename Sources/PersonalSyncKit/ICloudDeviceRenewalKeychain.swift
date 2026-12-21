@@ -8,11 +8,12 @@ import Security
 private struct ICloudRenewalKeychainItem: Sendable {
     let product: ICloudRenewalProduct
     let account: String
+    var namespace = "icloud-renewal"
 
     private var identity: [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "com.significanthobbies.icloud-renewal." + product.rawValue,
+            kSecAttrService as String: "com.significanthobbies." + namespace + "." + product.rawValue,
             kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: false,
             kSecUseDataProtectionKeychain as String: true
@@ -62,8 +63,8 @@ private struct ICloudRenewalKeychainItem: Sendable {
 actor ICloudRenewalKeychainStateStore: ICloudRenewalStateStore {
     private let item: ICloudRenewalKeychainItem
 
-    init(product: ICloudRenewalProduct) {
-        item = ICloudRenewalKeychainItem(product: product, account: "enrollment")
+    init(product: ICloudRenewalProduct, namespace: String = "icloud-renewal") {
+        item = ICloudRenewalKeychainItem(product: product, account: "enrollment", namespace: namespace)
     }
 
     func load() throws -> ICloudRenewalEnrollment? {
@@ -77,6 +78,31 @@ actor ICloudRenewalKeychainStateStore: ICloudRenewalStateStore {
     func save(_ enrollment: ICloudRenewalEnrollment) throws {
         guard enrollment.valid else { throw ICloudRenewalError.secureStorageUnavailable }
         try item.save(JSONEncoder().encode(enrollment))
+    }
+
+    func delete() throws { try item.delete() }
+}
+
+/// Only an in-flight claim and its bounded result are retained locally.
+/// Separate namespace keeps execution consent independent of token renewal.
+actor ICloudExecutionKeychainReceiptStore: ICloudExecutionReceiptStore {
+    private let item: ICloudRenewalKeychainItem
+
+    init(product: ICloudRenewalProduct) {
+        item = ICloudRenewalKeychainItem(product: product, account: "receipt", namespace: "icloud-execution")
+    }
+
+    func load() throws -> ICloudExecutionReservation? {
+        guard let data = try item.read() else { return nil }
+        guard let reservation = try? JSONDecoder().decode(ICloudExecutionReservation.self, from: data), reservation.valid else {
+            throw ICloudRenewalError.secureStorageUnavailable
+        }
+        return reservation
+    }
+
+    func save(_ reservation: ICloudExecutionReservation) throws {
+        guard reservation.valid else { throw ICloudRenewalError.secureStorageUnavailable }
+        try item.save(JSONEncoder().encode(reservation))
     }
 
     func delete() throws { try item.delete() }
@@ -119,8 +145,8 @@ actor ICloudRenewalKeychainIdentity: ICloudRenewalSigningIdentity {
 
     private let item: ICloudRenewalKeychainItem
 
-    init(product: ICloudRenewalProduct) {
-        item = ICloudRenewalKeychainItem(product: product, account: "signing-identity")
+    init(product: ICloudRenewalProduct, namespace: String = "icloud-renewal") {
+        item = ICloudRenewalKeychainItem(product: product, account: "signing-identity", namespace: namespace)
     }
 
     func preparePublicKey() throws -> Data {
