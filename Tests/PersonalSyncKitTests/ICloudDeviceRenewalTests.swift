@@ -1002,4 +1002,247 @@ struct ICloudDeviceExecutionTests {
         ICloudExecutionProcessLock.release(otherProductAgain)
     }
 }
+private actor HostedIdentityFixture: HostedJournalIdentityStore {
+    private var value: HostedJournalIdentity?
+    init(_ value: HostedJournalIdentity? = nil) { self.value = value }
+    func load() -> HostedJournalIdentity? { value }
+    func save(_ identity: HostedJournalIdentity) { value = identity }
+    func delete() { value = nil }
+}
+
+private actor HostedTransportFixture: HostedJournalTransport {
+    struct Call: Sendable { let endpoint: HostedJournalEndpoint; let body: Data }
+    struct Step: Sendable {
+        let endpoint: HostedJournalEndpoint
+        let result: Result<Data, HostedJournalError>
+        init(_ endpoint: HostedJournalEndpoint, _ json: String) {
+            self.endpoint = endpoint; result = .success(Data(json.utf8))
+        }
+        init(_ endpoint: HostedJournalEndpoint, error: HostedJournalError) {
+            self.endpoint = endpoint; result = .failure(error)
+        }
+    }
+    private var steps: [Step]
+    private(set) var calls: [Call] = []
+    init(_ steps: [Step]) { self.steps = steps }
+
+    func post(_ endpoint: HostedJournalEndpoint, body: Data) throws -> Data {
+        calls.append(.init(endpoint: endpoint, body: body))
+        guard let first = steps.first, first.endpoint == endpoint else {
+            Issue.record("Unexpected hosted endpoint: \(endpoint.rawValue)")
+            throw HostedJournalError.invalidResponse
+        }
+        return try steps.removeFirst().result.get()
+    }
+}
+
+private struct HostedOwnerChangingTransport: HostedJournalTransport {
+    let base: HostedTransportFixture
+    let token: RenewalTokenFixture
+    func post(_ endpoint: HostedJournalEndpoint, body: Data) async throws -> Data {
+        let data = try await base.post(endpoint, body: body)
+        if endpoint == .commit { await token.switchOwner(String(repeating: "e", count: 64)) }
+        return data
+    }
+}
+
+@Suite("Hosted journal device transport")
+struct HostedJournalClientTests {
+    private let device = String(repeating: "1", count: 64)
+    private let ticket = String(repeating: "2", count: 64)
+    private let nonce = String(repeating: "3", count: 64)
+    private let epoch = "7f41331a-0e09-4a65-b2a0-9863a421a1fc"
+    private let now = "2026-12-23T08:00:00.000Z"
+    private let expiry = "2026-12-23T08:04:00.000Z"
+
+    private var enrolled: HostedJournalIdentity {
+        .init(deviceID: device, ownerFingerprint: fixtureOwnerFingerprint, pendingExpiresAt: nil)
+    }
+
+    private func authority(state: String = "active", nativeAllowed: Bool = true) -> String {
+        """
+        {"epoch":"\(epoch)","consentRevision":1,"state":"\(state)","sequence":42,"mcpAllowed":true,"nativeAllowed":\(nativeAllowed),"nativeRevision":1}
+        """
+    }
+
+    private var challenge: HostedTransportFixture.Step {
+        .init(.challenge, "{\"challenge\":\"\(nonce)\",\"expiresAt\":\"\(expiry)\",\"serverNow\":\"\(now)\"}")
+    }
+
+    private var start: HostedTransportFixture.Step {
+        .init(.enrollStart, """
+            {"deviceId":"\(device)","challenge":"\(nonce)","expiresAt":"\(expiry)","serverNow":"\(now)","apiToken":"fixture-public-api"}
+            """)
+    }
+
+    private func finish(state: String = "staging") -> HostedTransportFixture.Step {
+        .init(.enrollFinish, "{\"deviceId\":\"\(device)\",\"authority\":\(authority(state: state))}")
+    }
+
+    private func client(transport: any HostedJournalTransport, token: RenewalTokenFixture = .init([]),
+                        signing: RenewalIdentityFixture = .init(existing: true), store: HostedIdentityFixture) -> HostedJournalClient {
+        .init(product: .calorie, transport: transport, tokenProvider: token, signingIdentity: signing, store: store)
+    }
+
+    private func body(_ call: HostedTransportFixture.Call) throws -> [String: Any] {
+        try #require(JSONSerialization.jsonObject(with: call.body) as? [String: Any])
+    }
+
+    @Test("Explicit hosted enrollment has a distinct signature domain and never persists the Apple token")
+    func enrollment() async throws {
+        let transport = HostedTransportFixture([start, finish()])
+        let token = RenewalTokenFixture(["fixture-one-use-web-token"])
+        let signing = RenewalIdentityFixture()
+        let store = HostedIdentityFixture()
+        let subject = client(transport: transport, token: token, signing: signing, store: store)
+        await #expect(throws: HostedJournalError.confirmationRequired) { _ = try await subject.enroll(ticket: ticket, confirmed: false) }
+        #expect(await transport.calls.isEmpty)
+        let authority = try await subject.enroll(ticket: ticket, confirmed: true)
+        #expect(authority.state == .staging)
+        #expect(authority.epoch == epoch)
+        #expect(try await subject.localIdentityStatus() == .enrolled)
+        let call = try #require(await transport.calls.last)
+        let fields = try body(call)
+        let encoded = try #require(fields["signature"] as? String)
+        let raw = try #require(Data(base64Encoded: encoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/") + "=="))
+        let key = try P256.Signing.PublicKey(x963Representation: await signing.existingPublicKey())
+        let signature = try P256.Signing.ECDSASignature(rawRepresentation: raw)
+        #expect(key.isValidSignature(signature, for: HostedJournalWire.signedMessage(product: .calorie, purpose: "enroll", deviceID: device,
+                                                                                   challenge: nonce, payload: "fixture-one-use-web-token")))
+        #expect(!key.isValidSignature(signature, for: ICloudRenewalWire.signedMessage(product: .calorie, purpose: "enroll", deviceID: device,
+                                                                                    challenge: nonce, webToken: "fixture-one-use-web-token")))
+        let persisted = try JSONEncoder().encode(try #require(await store.load()))
+        #expect(!String(decoding: persisted, as: UTF8.self).contains("fixture-one-use-web-token"))
+        #expect(!String(decoding: persisted, as: UTF8.self).contains("fixture-public-api"))
+    }
+
+    @Test("Lost enrollment response recovers authority through the same signed identity before upload")
+    func recoverEnrollment() async throws {
+        let transport = HostedTransportFixture([start, .init(.enrollFinish, error: .networkUnavailable),
+                                                challenge, .init(.status, authority(state: "staging"))])
+        let token = RenewalTokenFixture(["fixture-one-use-web-token"])
+        let store = HostedIdentityFixture()
+        let signing = RenewalIdentityFixture()
+        let subject = client(transport: transport, token: token, signing: signing, store: store)
+        await #expect(throws: HostedJournalError.networkUnavailable) { _ = try await subject.enroll(ticket: ticket, confirmed: true) }
+        #expect(try await subject.localIdentityStatus() == .pendingEnrollment)
+        await #expect(throws: HostedJournalError.enrollmentPending) {
+            _ = try await subject.request(.stage, payload: Data("{}".utf8))
+        }
+        #expect(await transport.calls.count == 2)
+        #expect(try await subject.authority().state == .staging)
+        #expect(try await subject.localIdentityStatus() == .enrolled)
+        #expect(await signing.preparations == 1)
+        #expect(await token.apiIdentifiers.count == 1)
+    }
+
+    @Test("A transport interruption does not regenerate or automatically replay the durable application request")
+    func explicitRetry() async throws {
+        let transport = HostedTransportFixture([challenge, .init(.commit, error: .networkUnavailable),
+                                                challenge, .init(.commit, "{\"records\":[],\"sequence\":43}")])
+        let subject = client(transport: transport, store: .init(enrolled))
+        let raw = "{ \"epoch\":\"\(epoch)\", \"requestId\":\"stable-fixture\",\"mutations\":[] }"
+        let payload = Data(raw.utf8)
+        await #expect(throws: HostedJournalError.networkUnavailable) {
+            _ = try await subject.request(.commit, payload: payload)
+        }
+        #expect(await transport.calls.count == 2)
+        _ = try await subject.request(.commit, payload: payload)
+        let commits = await transport.calls.filter { $0.endpoint == .commit }
+        #expect(commits.count == 2)
+        #expect(try body(commits[0])["payload"] as? String == raw)
+        #expect(try body(commits[1])["payload"] as? String == raw)
+    }
+
+    @Test("An account change blocks dispatch and withholds a returned journal result")
+    func ownerIsolation() async throws {
+        let token = RenewalTokenFixture([])
+        let transport = HostedTransportFixture([challenge, .init(.commit, "{\"records\":[],\"sequence\":1}")])
+        let subject = client(transport: HostedOwnerChangingTransport(base: transport, token: token), token: token,
+                             store: .init(enrolled))
+        await token.switchOwner(String(repeating: "e", count: 64))
+        await #expect(throws: HostedJournalError.accountMismatch) { _ = try await subject.request(.commit, payload: Data("{}".utf8)) }
+        #expect(await transport.calls.isEmpty)
+        await token.switchOwner(fixtureOwnerFingerprint)
+        await #expect(throws: HostedJournalError.accountMismatch) { _ = try await subject.request(.commit, payload: Data("{}".utf8)) }
+        #expect(await transport.calls.count == 2)
+    }
+
+    @Test("Native revocation disables requests before the service acknowledges")
+    func revokeLocally() async throws {
+        let store = HostedIdentityFixture(enrolled)
+        let transport = HostedTransportFixture([challenge, .init(.revoke, error: .networkUnavailable),
+                                                challenge, .init(.revoke, authority(nativeAllowed: false))])
+        let subject = client(transport: transport, store: store)
+        let payload = Data("{\"epoch\":\"\(epoch)\"}".utf8)
+        await #expect(throws: HostedJournalError.confirmationRequired) { _ = try await subject.request(.revoke, payload: payload) }
+        await #expect(throws: HostedJournalError.networkUnavailable) { _ = try await subject.request(.revoke, payload: payload, confirmed: true) }
+        #expect(await store.load()?.disabled == true)
+        await #expect(throws: HostedJournalError.nativeAccessDisabled) { _ = try await subject.request(.commit, payload: Data("{}".utf8)) }
+        #expect(await transport.calls.count == 2)
+        _ = try await subject.request(.revoke, payload: payload, confirmed: true)
+        #expect(try await subject.localIdentityStatus() == .disabled)
+    }
+
+    @Test("Cancelled setup may clear only verified retired credentials")
+    func cancelledSetup() async throws {
+        let store = HostedIdentityFixture(enrolled)
+        let signing = RenewalIdentityFixture(existing: true)
+        let transport = HostedTransportFixture([challenge, .init(.status, authority()),
+                                                challenge, .init(.abort, authority(state: "cancelled", nativeAllowed: false)),
+                                                challenge, .init(.status, authority(state: "cancelled", nativeAllowed: false))])
+        let subject = client(transport: transport, signing: signing, store: store)
+        await #expect(throws: HostedJournalError.enrollmentPending) { try await subject.forgetRetiredEnrollment(confirmed: true) }
+        #expect(await store.load() != nil)
+        _ = try await subject.request(.abort, payload: Data("{\"epoch\":\"\(epoch)\"}".utf8), confirmed: true)
+        #expect(try await subject.localIdentityStatus() == .disabled)
+        try await subject.forgetRetiredEnrollment(confirmed: true)
+        #expect(await store.load() == nil)
+        await #expect(throws: ICloudRenewalError.secureIdentityUnavailable) { _ = try await signing.existingPublicKey() }
+    }
+
+    @Test("Malformed or oversized payloads and an absent local identity do not make requests")
+    func payloadBounds() async throws {
+        let transport = HostedTransportFixture([])
+        let subject = client(transport: transport, store: .init(enrolled))
+        await #expect(throws: HostedJournalError.invalidPayload) { _ = try await subject.request(.commit, payload: Data("[]".utf8)) }
+        await #expect(throws: HostedJournalError.invalidPayload) {
+            _ = try await subject.request(.commit, payload: Data(repeating: 0x20, count: HostedJournalWire.maxPayload + 1))
+        }
+        await #expect(throws: HostedJournalError.confirmationRequired) { _ = try await subject.request(.activate, payload: Data("{}".utf8)) }
+        let absent = client(transport: transport, store: .init())
+        #expect(try await absent.localIdentityStatus() == .notEnrolled)
+        await #expect(throws: HostedJournalError.enrollmentRequired) { _ = try await absent.authority() }
+        #expect(await transport.calls.isEmpty)
+    }
+
+    @Test("Explicit recovery resets only expired local credentials and does not contact or change server authority")
+    func localRecovery() async throws {
+        var pending = enrolled
+        pending.pendingExpiresAt = Date().addingTimeInterval(60)
+        let recentStore = HostedIdentityFixture(pending)
+        let transport = HostedTransportFixture([])
+        let recent = client(transport: transport, store: recentStore)
+        await #expect(throws: HostedJournalError.confirmationRequired) { try await recent.resetLocalKeyForRecovery(confirmed: false) }
+        await #expect(throws: HostedJournalError.enrollmentPending) { try await recent.resetLocalKeyForRecovery(confirmed: true) }
+        #expect(await recentStore.load() != nil)
+        pending.pendingExpiresAt = Date().addingTimeInterval(-181)
+        let oldStore = HostedIdentityFixture(pending)
+        let old = client(transport: transport, store: oldStore)
+        try await old.resetLocalKeyForRecovery(confirmed: true)
+        #expect(await oldStore.load() == nil)
+        #expect(await transport.calls.isEmpty)
+    }
+
+    @Test("Product endpoints and safe error classification are fixed")
+    func errorBoundary() throws {
+        #expect(try HostedJournalHTTPTransport.endpointURL(product: .calorie, endpoint: .commit).absoluteString ==
+                "https://calorie-icloud-mcp.sarthakagrawal927.workers.dev/icloud/hosted/commit")
+        let conflict = Data("{\"error\":{\"code\":\"conflict\",\"message\":\"fixture-sensitive-value\"}}".utf8)
+        #expect(HostedJournalHTTPTransport.serverError(conflict, status: 409) == .server(code: "conflict", status: 409))
+        #expect(!HostedJournalHTTPTransport.serverError(conflict, status: 409).localizedDescription.contains("fixture-sensitive-value"))
+        let unknown = Data("{\"error\":{\"code\":\"fixture_secret\"}}".utf8)
+        #expect(HostedJournalHTTPTransport.serverError(unknown, status: 400) == .invalidResponse)
+    }
+}
 #endif
