@@ -535,6 +535,27 @@ export class HostedStore<K extends string> {
     return result;
   }
 
+  async grantMcp(owner: Owner, expectedConsentRevision: number) {
+    if (owner.state !== 'active' || !owner.native_allowed) {
+      throw new HostedJournalError('consent_changed', 'A current native grant is required.');
+    }
+    if (owner.mcp_allowed && owner.consent_revision === expectedConsentRevision + 1) {
+      await this.assertUnchanged(owner);
+      return authorityResult(owner);
+    }
+    if (owner.mcp_allowed || owner.consent_revision !== expectedConsentRevision ||
+        !Number.isSafeInteger(expectedConsentRevision + 1)) {
+      throw new HostedJournalError('conflict', 'Delegated consent changed before authorization.');
+    }
+    const result = await this.db.prepare(`UPDATE hosted_authorities SET mcp_allowed = 1,
+      consent_revision = consent_revision + 1 WHERE ${ownerGuard}`)
+      .bind(...guardValues(owner)).run();
+    if (result.meta.changes !== 1) {
+      throw new HostedJournalError('conflict', 'Delegated consent changed before authorization.');
+    }
+    return { ...authorityResult(owner), mcpAllowed: true, consentRevision: owner.consent_revision + 1 };
+  }
+
   async revoke(owner: Owner, grant: 'native' | 'mcp') {
     const change =
       grant === 'native'

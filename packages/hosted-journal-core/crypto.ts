@@ -24,7 +24,7 @@ export function ownerKey(product: string, principal: HostedPrincipal) {
     !/^[0-9a-f]{64}$/u.test(principal.appleOwnerFingerprint) ||
     !/^https:\/\/[A-Za-z0-9.-]+\.auth0\.com\/$/u.test(principal.issuer)
   ) {
-    throw new HostedJournalError('account_mismatch', 'Verify the linked Calorie account.');
+    throw new HostedJournalError('account_mismatch', 'Verify the linked product account.');
   }
   return sha256(
     canonicalJson([product, principal.issuer, principal.subject, principal.appleOwnerFingerprint])

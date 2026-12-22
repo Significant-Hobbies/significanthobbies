@@ -193,6 +193,19 @@ describe("isolated encrypted journal core", () => {
     await expect(store.read(current, "item", "a")).rejects.toMatchObject({ code: "unavailable" });
   });
 
+  it("reauthorizes delegated consent at an exact revision without changing the journal epoch", async () => {
+    const principal = owner("fixture-ten", "0");
+    const { store, epoch } = await qualify(principal, migration("c"));
+    await store.revoke(await store.authority(principal), "mcp");
+    const revoked = await store.authority(principal);
+    const grant = await store.grantMcp(revoked, revoked.consent_revision);
+    expect(grant).toMatchObject({ epoch, mcpAllowed: true, consentRevision: revoked.consent_revision + 1 });
+    expect(await store.grantMcp(await store.authority(principal), revoked.consent_revision)).toEqual(grant);
+    await expect(store.grantMcp(await store.authority(principal), revoked.consent_revision - 1)).rejects.toMatchObject({ code: "conflict" });
+    await store.revoke(await store.authority(principal), "native");
+    await expect(store.grantMcp(await store.authority(principal), grant.consentRevision)).rejects.toMatchObject({ code: "consent_changed" });
+  });
+
   it("erases only an exact exported projection, returns the frozen receipt, and never restores a previous source", async () => {
     const principal = owner("fixture-nine", "9");
     const { store, replica, epoch, staged } = await qualify(principal, migration("a"));
