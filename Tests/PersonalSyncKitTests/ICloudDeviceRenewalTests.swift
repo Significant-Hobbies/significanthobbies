@@ -1119,9 +1119,9 @@ struct HostedJournalClientTests {
         .init(deviceID: device, ownerFingerprint: fixtureOwnerFingerprint, pendingExpiresAt: nil)
     }
 
-    private func authority(state: String = "active", nativeAllowed: Bool = true) -> String {
+    private func authority(state: String = "active", nativeAllowed: Bool = true, mcpAllowed: Bool = true) -> String {
         """
-        {"epoch":"\(epoch)","consentRevision":1,"state":"\(state)","sequence":42,"mcpAllowed":true,"nativeAllowed":\(nativeAllowed),"nativeRevision":1}
+        {"epoch":"\(epoch)","consentRevision":1,"state":"\(state)","sequence":42,"mcpAllowed":\(mcpAllowed),"nativeAllowed":\(nativeAllowed),"nativeRevision":1}
         """
     }
 
@@ -1360,6 +1360,26 @@ struct HostedJournalClientTests {
         await #expect(throws: HostedJournalError.identity(.secureStorageUnavailable)) {
             try await unreadable.forgetRetiredEnrollment(confirmed: true)
         }
+    }
+
+    @Test("Hosted erasure requires consent and a frozen authority receipt")
+    func erasureConfirmation() async throws {
+        let store = HostedIdentityFixture(enrolled)
+        let transport = HostedTransportFixture([challenge, .init(.erase, authority(state: "active")),
+                                                challenge, .init(.erase, authority(state: "frozen", nativeAllowed: false, mcpAllowed: false))])
+        let subject = client(transport: transport, store: store)
+        let request = Data("{}".utf8)
+        await #expect(throws: HostedJournalError.confirmationRequired) {
+            _ = try await subject.request(.erase, payload: request)
+        }
+        #expect(await transport.calls.isEmpty)
+        await #expect(throws: HostedJournalError.invalidResponse) {
+            _ = try await subject.request(.erase, payload: request, confirmed: true)
+        }
+        #expect(try await subject.localIdentityStatus() == .enrolled)
+        _ = try await subject.request(.erase, payload: request, confirmed: true)
+        #expect(try await subject.localIdentityStatus() == .disabled)
+        #expect(await store.load()?.retired == true)
     }
 
     @Test("Stored identity decoding validates the owner, signer and verified retirement state")

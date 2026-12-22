@@ -24,9 +24,9 @@ public struct HostedJournalAuthority: Codable, Equatable, Sendable {
 /// Semantic transport actions. Product-specific record and receipt schemas
 /// belong to the consuming application, not this identity transport.
 public enum HostedJournalOperation: String, Sendable {
-    case status, stage, activate, commit, changes, abort, revoke
+    case status, stage, activate, commit, changes, abort, revoke, erase
 
-    fileprivate var requiresConfirmation: Bool { [.activate, .abort, .revoke].contains(self) }
+    fileprivate var requiresConfirmation: Bool { [.activate, .abort, .revoke, .erase].contains(self) }
 }
 
 public enum HostedJournalError: LocalizedError, Equatable, Sendable {
@@ -123,6 +123,7 @@ enum HostedJournalEndpoint: String, Sendable {
     case changes = "/icloud/hosted/changes"
     case abort = "/icloud/hosted/abort"
     case revoke = "/icloud/hosted/revoke"
+    case erase = "/icloud/hosted/erase"
 
     init(operation: HostedJournalOperation) throws {
         guard let endpoint = Self(rawValue: "/icloud/hosted/" + operation.rawValue) else { throw HostedJournalError.invalidPayload }
@@ -320,10 +321,13 @@ public actor HostedJournalClient {
         let result = try await post(HostedJournalEndpoint(operation: operation), Signed(deviceId: device.deviceID,
                                                     challenge: challenge.challenge, payload: payload, signature: signature))
         if operation != .revoke { try await requireOwner(device) }
-        if [.status, .activate, .abort, .revoke].contains(operation) {
+        if [.status, .activate, .abort, .revoke, .erase].contains(operation) {
             let authority = try decodeAuthority(result)
             if operation == .abort, authority.state != .cancelled { throw HostedJournalError.invalidResponse }
             if operation == .revoke, authority.nativeAllowed { throw HostedJournalError.invalidResponse }
+            if operation == .erase, authority.state != .frozen || authority.nativeAllowed || authority.mcpAllowed {
+                throw HostedJournalError.invalidResponse
+            }
             device.pendingExpiresAt = nil
             device.pendingTicketDigest = nil
             let retired = !authority.nativeAllowed || authority.state == .cancelled
