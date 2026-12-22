@@ -10,5 +10,12 @@
   },
   "engines": {
     "node": ">=22"
-  }
+  },
+  "exports": {
+    "./hosted-journal": "./packages/hosted-journal-core/index.ts",
+    "./hosted-journal/schema.sql": "./packages/hosted-journal-core/schema.sql"
+  },
+  "files": [
+    "packages/hosted-journal-core"
+  ]
 }
