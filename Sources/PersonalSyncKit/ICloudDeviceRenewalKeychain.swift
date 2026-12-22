@@ -108,6 +108,35 @@ actor ICloudExecutionKeychainReceiptStore: ICloudExecutionReceiptStore {
     func delete() throws { try item.delete() }
 }
 
+/// A hosted grant is independent of both prior iCloud web renewal and the
+/// native execution identity. No journal payload or Apple token lives here.
+actor HostedJournalKeychainStore: HostedJournalIdentityStore {
+    private let item: ICloudRenewalKeychainItem
+
+    init(product: ICloudRenewalProduct) {
+        item = ICloudRenewalKeychainItem(product: product, account: "enrollment", namespace: "icloud-hosted-journal")
+    }
+
+    func load() throws -> HostedJournalIdentity? {
+        guard let data = try item.read() else { return nil }
+        return try Self.decode(data)
+    }
+
+    static func decode(_ data: Data) throws -> HostedJournalIdentity {
+        guard let identity = try? JSONDecoder().decode(HostedJournalIdentity.self, from: data), identity.valid else {
+            throw ICloudRenewalError.secureStorageUnavailable
+        }
+        return identity
+    }
+
+    func save(_ identity: HostedJournalIdentity) throws {
+        guard identity.valid else { throw ICloudRenewalError.secureStorageUnavailable }
+        try item.save(JSONEncoder().encode(identity))
+    }
+
+    func delete() throws { try item.delete() }
+}
+
 /// Prefer a hardware-backed P-256 signing key. On hardware without a Secure
 /// Enclave, store a P-256 private key in the same non-migrating Keychain.
 actor ICloudRenewalKeychainIdentity: ICloudRenewalSigningIdentity {
