@@ -70,6 +70,8 @@ public enum HostedJournalError: LocalizedError, Equatable, Sendable {
             case "busy": "Another journal change is in progress. Try again shortly."
             case "reconnect_required": "Reconnect the original journal before completing setup."
             case "authority_changed", "consent_changed": "Journal authority or consent changed. Refresh the connection before continuing."
+            case "protected_record": "This protected journal record requires an action in the native app."
+            case "reference_missing": "A required journal or planner record could not be found."
             default: "The hosted journal could not complete this request."
             }
         }

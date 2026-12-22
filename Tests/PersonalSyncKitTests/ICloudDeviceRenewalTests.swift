@@ -1482,6 +1482,11 @@ struct HostedJournalClientTests {
         let conflict = Data("{\"error\":{\"code\":\"conflict\",\"message\":\"fixture-sensitive-value\"}}".utf8)
         #expect(HostedJournalHTTPTransport.serverError(conflict, status: 409) == .server(code: "conflict", status: 409))
         #expect(!HostedJournalHTTPTransport.serverError(conflict, status: 409).localizedDescription.contains("fixture-sensitive-value"))
+        for code in ["protected_record", "reference_missing"] {
+            let known = Data("{\"error\":{\"code\":\"\(code)\",\"message\":\"fixture-sensitive-value\"}}".utf8)
+            #expect(HostedJournalHTTPTransport.serverError(known, status: 409) == .server(code: code, status: 409))
+            #expect(!HostedJournalHTTPTransport.serverError(known, status: 409).localizedDescription.contains("fixture-sensitive-value"))
+        }
         let unknown = Data("{\"error\":{\"code\":\"fixture_secret\"}}".utf8)
         #expect(HostedJournalHTTPTransport.serverError(unknown, status: 400) == .invalidResponse)
     }
