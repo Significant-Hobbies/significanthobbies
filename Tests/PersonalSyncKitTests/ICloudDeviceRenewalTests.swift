@@ -1362,6 +1362,23 @@ struct HostedJournalClientTests {
         }
     }
 
+    @Test("Re-enabling hosted MCP requires explicit consent and an active granted receipt")
+    func authorizeMcpConfirmation() async throws {
+        let transport = HostedTransportFixture([challenge, .init(.authorizeMcp, authority(mcpAllowed: false)),
+                                                challenge, .init(.authorizeMcp, authority())])
+        let subject = client(transport: transport, store: HostedIdentityFixture(enrolled))
+        let payload = Data("{\"consentRevision\":1,\"confirm\":true}".utf8)
+        await #expect(throws: HostedJournalError.confirmationRequired) {
+            _ = try await subject.request(.authorizeMcp, payload: payload)
+        }
+        #expect(await transport.calls.isEmpty)
+        await #expect(throws: HostedJournalError.invalidResponse) {
+            _ = try await subject.request(.authorizeMcp, payload: payload, confirmed: true)
+        }
+        _ = try await subject.request(.authorizeMcp, payload: payload, confirmed: true)
+        #expect(try await subject.localIdentityStatus() == .enrolled)
+    }
+
     @Test("Hosted erasure requires consent and a frozen authority receipt")
     func erasureConfirmation() async throws {
         let store = HostedIdentityFixture(enrolled)
