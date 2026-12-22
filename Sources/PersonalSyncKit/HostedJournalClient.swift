@@ -219,10 +219,26 @@ public actor HostedJournalClient {
         catch { throw HostedJournalError.sanitized(error) }
     }
 
-    /// Call only after the native journal's migration lock is durably stored
-    /// and the owner explicitly consents. A lost finish response can recover
-    /// by requesting authority status with the same persisted signing key.
-    public func enroll(ticket: String, confirmed: Bool) async throws -> HostedJournalAuthority {
+    /// The local signer identifier is suitable for binding a product replica
+    /// to that exact enrollment. Verify the current Apple Account first.
+    public func localDeviceID() async throws -> String? {
+        try await exclusive {
+            guard let device = try await storedIdentity() else { return nil }
+            try await requireOwner(device)
+            return device.deviceID
+        }
+    }
+
+    /// The native journal must durably lock old writers before remote finish.
+    /// Either lock it before calling this method or supply an idempotent
+    /// `beforeFinish` callback to do so after ticket and Apple preflight. The
+    /// callback receives the persisted device identifier and must not call
+    /// back into this client. A failed callback leaves the pending identity
+    /// available for recovery, without submitting the remote finish.
+    public func enroll(
+        ticket: String, confirmed: Bool,
+        beforeFinish: (@Sendable (String) async throws -> Void)? = nil
+    ) async throws -> HostedJournalAuthority {
         guard confirmed else { throw HostedJournalError.confirmationRequired }
         let ticket = ticket.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard ICloudRenewalWire.isHexID(ticket) else { throw HostedJournalError.invalidTicket }
@@ -244,6 +260,12 @@ public actor HostedJournalClient {
             let start: Started = try decode(try await post(.enrollStart, Start(ticket: ticket, publicKey: publicKey.base64URL)))
             guard ICloudRenewalWire.isHexID(start.deviceId), ICloudRenewalWire.isHexID(start.challenge),
                   ICloudRenewalWire.validAPIIdentifier(start.apiToken) else { throw HostedJournalError.invalidResponse }
+            // A callback can fence the current Apple account's source before
+            // finish verifies its token. Require the ticket's pinned account
+            // fingerprint up front for this mode.
+            if beforeFinish != nil || start.appleOwnerFingerprint != nil {
+                guard start.appleOwnerFingerprint == owner else { throw HostedJournalError.accountMismatch }
+            }
             let window = try window(expiry: start.expiresAt, serverNow: start.serverNow, maximum: 600)
             if let previous, previous.deviceID != start.deviceId { throw HostedJournalError.enrollmentPending }
             var device = HostedJournalIdentity(deviceID: start.deviceId, ownerFingerprint: owner,
@@ -261,6 +283,14 @@ public actor HostedJournalClient {
             catch {
                 if previous == nil { try await store.delete() }
                 throw error
+            }
+            if let beforeFinish {
+                try await requireOwner(device)
+                try await beforeFinish(device.deviceID)
+                // The callback may have created durable migration state. Keep
+                // its signer even if the account changes or challenge expires.
+                try await requireOwner(device)
+                try window.check()
             }
             let reply: Finished = try decode(try await post(.enrollFinish, Finish(ticket: ticket, deviceId: device.deviceID,
                                                                                challenge: start.challenge, webToken: token, signature: signature)))
@@ -460,6 +490,7 @@ public actor HostedJournalClient {
     private struct Start: Encodable { let ticket: String; let publicKey: String }
     private struct Started: Decodable {
         let deviceId: String; let challenge: String; let expiresAt: Date; let serverNow: Date; let apiToken: String
+        let appleOwnerFingerprint: String?
     }
     private struct Finish: Encodable {
         let ticket: String; let deviceId: String; let challenge: String; let webToken: String; let signature: String
