@@ -24,10 +24,10 @@ public struct HostedJournalAuthority: Codable, Equatable, Sendable {
 /// Semantic transport actions. Product-specific record and receipt schemas
 /// belong to the consuming application, not this identity transport.
 public enum HostedJournalOperation: String, Sendable {
-    case status, stage, activate, commit, changes, abort, revoke, erase
+    case status, stage, activate, commit, changes, abort, revoke, erase, semantic
     case authorizeMcp = "authorize-mcp"
 
-    fileprivate var requiresConfirmation: Bool { [.activate, .abort, .revoke, .erase, .authorizeMcp].contains(self) }
+    fileprivate var requiresConfirmation: Bool { [.activate, .abort, .revoke, .erase, .authorizeMcp, .semantic].contains(self) }
 }
 
 public enum HostedJournalError: LocalizedError, Equatable, Sendable {
@@ -126,6 +126,7 @@ enum HostedJournalEndpoint: String, Sendable {
     case revoke = "/icloud/hosted/revoke"
     case erase = "/icloud/hosted/erase"
     case authorizeMcp = "/icloud/hosted/authorize-mcp"
+    case semantic = "/icloud/hosted/semantic"
 
     init(operation: HostedJournalOperation) throws {
         guard let endpoint = Self(rawValue: "/icloud/hosted/" + operation.rawValue) else { throw HostedJournalError.invalidPayload }

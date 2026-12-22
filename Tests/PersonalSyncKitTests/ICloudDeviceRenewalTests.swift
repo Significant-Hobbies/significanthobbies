@@ -1362,6 +1362,31 @@ struct HostedJournalClientTests {
         }
     }
 
+    @Test("Product semantic mutations require confirmation and transport an exact retryable request")
+    func semanticRequest() async throws {
+        let transport = HostedTransportFixture([challenge, .init(.semantic, error: .networkUnavailable),
+                                                challenge, .init(.semantic, "{\"state\":\"applied\"}")])
+        let subject = client(transport: transport, store: HostedIdentityFixture(enrolled))
+        let payload = Data("{ \"action\": \"synthetic.timer\", \"requestId\": \"stable-id\" }".utf8)
+        await #expect(throws: HostedJournalError.confirmationRequired) {
+            _ = try await subject.request(.semantic, payload: payload)
+        }
+        #expect(await transport.calls.isEmpty)
+        await #expect(throws: HostedJournalError.networkUnavailable) {
+            _ = try await subject.request(.semantic, payload: payload, confirmed: true)
+        }
+        #expect(await transport.calls.count == 2)
+        let result = try await subject.request(.semantic, payload: payload, confirmed: true)
+        #expect(result == Data("{\"state\":\"applied\"}".utf8))
+        let calls = await transport.calls
+        let firstChallenge = try body(calls[0])
+        #expect(firstChallenge["purpose"] as? String == "semantic")
+        let first = try body(calls[1])
+        let retry = try body(calls[3])
+        #expect(first["payload"] as? String == String(decoding: payload, as: UTF8.self))
+        #expect(first["payload"] as? String == retry["payload"] as? String)
+    }
+
     @Test("Re-enabling hosted MCP requires explicit consent and an active granted receipt")
     func authorizeMcpConfirmation() async throws {
         let transport = HostedTransportFixture([challenge, .init(.authorizeMcp, authority(mcpAllowed: false)),
