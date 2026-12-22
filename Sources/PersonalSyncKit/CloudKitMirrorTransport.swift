@@ -19,22 +19,32 @@ public struct CloudKitMirrorTransport: MirrorTransport {
     public static let defaultZoneName = "Sync"
     public static let defaultRecordType = "MirrorRecord"
 
+    /// Use encrypted payloads only with a separately provisioned record type
+    /// whose `encryptedPayload` field is an encrypted Bytes field in CloudKit.
+    public enum PayloadProtection: Sendable {
+        case standard
+        case encrypted
+    }
+
     public let id = "cloudkit"
 
     private let container: CKContainer
     private let zoneID: CKRecordZone.ID
     private let recordType: String
+    private let payloadProtection: PayloadProtection
     private let appendOnly: @Sendable (String) -> Bool
 
     public init(
         containerIdentifier: String,
         zoneName: String = defaultZoneName,
         recordType: String = defaultRecordType,
+        payloadProtection: PayloadProtection = .standard,
         appendOnly: @escaping @Sendable (String) -> Bool = { _ in false }
     ) {
         self.container = CKContainer(identifier: containerIdentifier)
         self.zoneID = CKRecordZone.ID(zoneName: zoneName, ownerName: CKCurrentUserDefaultName)
         self.recordType = recordType
+        self.payloadProtection = payloadProtection
         self.appendOnly = appendOnly
     }
 
@@ -93,7 +103,7 @@ public struct CloudKitMirrorTransport: MirrorTransport {
                     guard let cloudError = error as? CKError, cloudError.code == .unknownItem else { throw error }
                     destination = CKRecord(recordType: recordType, recordID: recordID)
                 }
-                try Self.populate(destination, from: record)
+                try Self.populate(destination, from: record, payloadProtection: payloadProtection)
                 saving.append(destination)
             }
             let result = try await database.modifyRecords(
@@ -185,13 +195,45 @@ public struct CloudKitMirrorTransport: MirrorTransport {
 
     // MARK: - Mapping
 
-    static func populate(_ destination: CKRecord, from record: MirrorRecord) throws {
+    private struct EncryptedPayload: Codable {
+        let version: Int
+        let deleted: Bool
+        let payload: Data?
+
+        init(payload: Data?) {
+            self.version = 1
+            self.deleted = payload == nil
+            self.payload = payload
+        }
+    }
+
+    static func populate(
+        _ destination: CKRecord, from record: MirrorRecord,
+        payloadProtection: PayloadProtection = .standard
+    ) throws {
         if let owner = record.hubOwnerID,
            let existingOwner = destination["hubOwnerID"] as? String, existingOwner != owner {
             throw MirrorSyncError.conflict(recordName: record.name)
         }
+        switch payloadProtection {
+        case .standard:
+            guard destination.encryptedValues["encryptedPayload"] == nil else {
+                throw MirrorSyncError.invalidResponse
+            }
+            destination["payload"] = record.payload as CKRecordValue?
+        case .encrypted:
+            // An existing standard record requires an explicit migration to a
+            // new record type. Never silently reinterpret a missing cipher as
+            // a deleted annotation or write its payload to an unencrypted key.
+            guard destination["payload"] == nil,
+                  destination["modifiedAt"] == nil || decodeRecord(destination, payloadProtection: .encrypted) != nil else {
+                throw MirrorSyncError.invalidResponse
+            }
+            let envelope = EncryptedPayload(payload: record.payload)
+            let encoded = try JSONEncoder().encode(envelope)
+            destination.encryptedValues["encryptedPayload"] = encoded as CKRecordValue
+        }
         destination["modifiedAt"] = record.modifiedAt as CKRecordValue
-        destination["payload"] = record.payload as CKRecordValue?
         destination["appendOnly"] = (record.appendOnly ? 1 : 0) as CKRecordValue
         // Old callers cannot erase a retained affiliation. A different known
         // owner requires explicit recovery, never a last-writer-wins rewrite.
@@ -199,16 +241,33 @@ public struct CloudKitMirrorTransport: MirrorTransport {
     }
 
     private func mirrorRecord(from ckRecord: CKRecord) -> MirrorRecord? {
-        Self.decodeRecord(ckRecord, appendOnly: appendOnly(ckRecord.recordID.recordName))
+        Self.decodeRecord(ckRecord, appendOnly: appendOnly(ckRecord.recordID.recordName),
+                          payloadProtection: payloadProtection)
     }
 
-    static func decodeRecord(_ ckRecord: CKRecord, appendOnly: Bool = false) -> MirrorRecord? {
+    static func decodeRecord(
+        _ ckRecord: CKRecord, appendOnly: Bool = false,
+        payloadProtection: PayloadProtection = .standard
+    ) -> MirrorRecord? {
         guard let modifiedAt = ckRecord["modifiedAt"] as? Date else { return nil }
+        let payload: Data?
+        switch payloadProtection {
+        case .standard:
+            guard ckRecord.encryptedValues["encryptedPayload"] == nil else { return nil }
+            payload = ckRecord["payload"] as? Data
+        case .encrypted:
+            guard ckRecord["payload"] == nil,
+                  let encoded = ckRecord.encryptedValues["encryptedPayload"] as? Data,
+                  let envelope = try? JSONDecoder().decode(EncryptedPayload.self, from: encoded),
+                  envelope.version == 1,
+                  envelope.deleted == (envelope.payload == nil) else { return nil }
+            payload = envelope.payload
+        }
         let appendOnlyFlag = (ckRecord["appendOnly"] as? Int ?? 0) != 0
         return MirrorRecord(
             name: ckRecord.recordID.recordName,
             modifiedAt: modifiedAt,
-            payload: ckRecord["payload"] as? Data,
+            payload: payload,
             appendOnly: appendOnlyFlag || appendOnly,
             hubOwnerID: ckRecord["hubOwnerID"] as? String
         )
