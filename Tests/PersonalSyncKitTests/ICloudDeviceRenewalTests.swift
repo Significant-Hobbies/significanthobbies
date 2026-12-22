@@ -1036,6 +1036,66 @@ private actor HostedTransportFixture: HostedJournalTransport {
     }
 }
 
+private actor FaultyHostedStore: HostedJournalIdentityStore {
+    private var value: HostedJournalIdentity?
+    private var deleteFailsOnce: Bool
+    private let loadFails: Bool
+
+    init(_ value: HostedJournalIdentity?, deleteFailsOnce: Bool = false, loadFails: Bool = false) {
+        self.value = value; self.deleteFailsOnce = deleteFailsOnce; self.loadFails = loadFails
+    }
+
+    func load() throws -> HostedJournalIdentity? {
+        if loadFails { throw ICloudRenewalError.secureStorageUnavailable }
+        return value
+    }
+
+    func save(_ identity: HostedJournalIdentity) { value = identity }
+    func delete() throws {
+        if deleteFailsOnce {
+            deleteFailsOnce = false
+            throw ICloudRenewalError.secureStorageUnavailable
+        }
+        value = nil
+    }
+}
+
+private final class HostedHTTPProtocol: URLProtocol, @unchecked Sendable {
+    private final class Fixture: @unchecked Sendable {
+        let lock = NSLock()
+        var pair: (Int, [String: String], Data)?
+        func set(_ pair: (Int, [String: String], Data)) {
+            lock.lock(); defer { lock.unlock() }; self.pair = pair
+        }
+        func take() -> (Int, [String: String], Data)? {
+            lock.lock(); defer { lock.unlock() }
+            let result = pair; pair = nil
+            return result
+        }
+    }
+    private static let fixture = Fixture()
+
+    static func prepare(status: Int, mime: String, data: Data, contentLength: Int? = nil) {
+        var headers = ["Content-Type": mime]
+        if let contentLength { headers["Content-Length"] = String(contentLength) }
+        fixture.set((status, headers, data))
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let (status, headers, data) = Self.fixture.take(), let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 private struct HostedOwnerChangingTransport: HostedJournalTransport {
     let base: HostedTransportFixture
     let token: RenewalTokenFixture
@@ -1080,7 +1140,7 @@ struct HostedJournalClientTests {
     }
 
     private func client(transport: any HostedJournalTransport, token: RenewalTokenFixture = .init([]),
-                        signing: RenewalIdentityFixture = .init(existing: true), store: HostedIdentityFixture) -> HostedJournalClient {
+                        signing: RenewalIdentityFixture = .init(existing: true), store: any HostedJournalIdentityStore) -> HostedJournalClient {
         .init(product: .calorie, transport: transport, tokenProvider: token, signingIdentity: signing, store: store)
     }
 
@@ -1140,7 +1200,7 @@ struct HostedJournalClientTests {
     func explicitRetry() async throws {
         let transport = HostedTransportFixture([challenge, .init(.commit, error: .networkUnavailable),
                                                 challenge, .init(.commit, "{\"records\":[],\"sequence\":43}")])
-        let subject = client(transport: transport, store: .init(enrolled))
+        let subject = client(transport: transport, store: HostedIdentityFixture(enrolled))
         let raw = "{ \"epoch\":\"\(epoch)\", \"requestId\":\"stable-fixture\",\"mutations\":[] }"
         let payload = Data(raw.utf8)
         await #expect(throws: HostedJournalError.networkUnavailable) {
@@ -1159,7 +1219,7 @@ struct HostedJournalClientTests {
         let token = RenewalTokenFixture([])
         let transport = HostedTransportFixture([challenge, .init(.commit, "{\"records\":[],\"sequence\":1}")])
         let subject = client(transport: HostedOwnerChangingTransport(base: transport, token: token), token: token,
-                             store: .init(enrolled))
+                             store: HostedIdentityFixture(enrolled))
         await token.switchOwner(String(repeating: "e", count: 64))
         await #expect(throws: HostedJournalError.accountMismatch) { _ = try await subject.request(.commit, payload: Data("{}".utf8)) }
         #expect(await transport.calls.isEmpty)
@@ -1189,8 +1249,7 @@ struct HostedJournalClientTests {
         let store = HostedIdentityFixture(enrolled)
         let signing = RenewalIdentityFixture(existing: true)
         let transport = HostedTransportFixture([challenge, .init(.status, authority()),
-                                                challenge, .init(.abort, authority(state: "cancelled", nativeAllowed: false)),
-                                                challenge, .init(.status, authority(state: "cancelled", nativeAllowed: false))])
+                                                challenge, .init(.abort, authority(state: "cancelled", nativeAllowed: false))])
         let subject = client(transport: transport, signing: signing, store: store)
         await #expect(throws: HostedJournalError.enrollmentPending) { try await subject.forgetRetiredEnrollment(confirmed: true) }
         #expect(await store.load() != nil)
@@ -1204,13 +1263,13 @@ struct HostedJournalClientTests {
     @Test("Malformed or oversized payloads and an absent local identity do not make requests")
     func payloadBounds() async throws {
         let transport = HostedTransportFixture([])
-        let subject = client(transport: transport, store: .init(enrolled))
+        let subject = client(transport: transport, store: HostedIdentityFixture(enrolled))
         await #expect(throws: HostedJournalError.invalidPayload) { _ = try await subject.request(.commit, payload: Data("[]".utf8)) }
         await #expect(throws: HostedJournalError.invalidPayload) {
             _ = try await subject.request(.commit, payload: Data(repeating: 0x20, count: HostedJournalWire.maxPayload + 1))
         }
         await #expect(throws: HostedJournalError.confirmationRequired) { _ = try await subject.request(.activate, payload: Data("{}".utf8)) }
-        let absent = client(transport: transport, store: .init())
+        let absent = client(transport: transport, store: HostedIdentityFixture())
         #expect(try await absent.localIdentityStatus() == .notEnrolled)
         await #expect(throws: HostedJournalError.enrollmentRequired) { _ = try await absent.authority() }
         #expect(await transport.calls.isEmpty)
@@ -1232,6 +1291,126 @@ struct HostedJournalClientTests {
         try await old.resetLocalKeyForRecovery(confirmed: true)
         #expect(await oldStore.load() == nil)
         #expect(await transport.calls.isEmpty)
+    }
+
+    @Test("Token preflight failure does not strand an unsubmitted enrollment")
+    func enrollmentPreflightFailure() async throws {
+        let transport = HostedTransportFixture([start])
+        let store = HostedIdentityFixture()
+        let subject = client(transport: transport, token: .init([]), signing: .init(), store: store)
+        await #expect(throws: HostedJournalError.identity(.appleAuthorizationRequired)) {
+            _ = try await subject.enroll(ticket: ticket, confirmed: true)
+        }
+        #expect(try await subject.localIdentityStatus() == .notEnrolled)
+        #expect(await transport.calls.map(\.endpoint) == [.enrollStart])
+    }
+
+    @Test("Pending enrollment rejects different tickets and can retire a definitively absent signer")
+    func recoverAbsentPending() async throws {
+        let transport = HostedTransportFixture([start, .init(.enrollFinish, error: .networkUnavailable),
+                                                .init(.challenge, error: .server(code: "invalid_device", status: 403))])
+        let store = HostedIdentityFixture()
+        let signing = RenewalIdentityFixture()
+        let subject = client(transport: transport, token: .init(["fixture-token"]), signing: signing, store: store)
+        await #expect(throws: HostedJournalError.networkUnavailable) {
+            _ = try await subject.enroll(ticket: ticket, confirmed: true)
+        }
+        await #expect(throws: HostedJournalError.enrollmentPending) {
+            _ = try await subject.enroll(ticket: String(repeating: "a", count: 64), confirmed: true)
+        }
+        #expect(await transport.calls.count == 2)
+        await #expect(throws: HostedJournalError.server(code: "invalid_device", status: 403)) {
+            _ = try await subject.authority()
+        }
+        #expect(await store.load()?.retired == true)
+        try await subject.forgetRetiredEnrollment(confirmed: true)
+        #expect(try await subject.localIdentityStatus() == .notEnrolled)
+        #expect(await transport.calls.count == 3)
+    }
+
+    @Test("Disabled pending signup can explicitly abandon the local signer")
+    func abandonDisabledPending() async throws {
+        var pending = enrolled
+        pending.pendingExpiresAt = Date().addingTimeInterval(300)
+        let store = HostedIdentityFixture(pending)
+        let transport = HostedTransportFixture([.init(.challenge, error: .networkUnavailable)])
+        let subject = client(transport: transport, store: store)
+        await #expect(throws: HostedJournalError.networkUnavailable) {
+            _ = try await subject.request(.revoke, payload: Data("{}".utf8), confirmed: true)
+        }
+        try await subject.resetLocalKeyForRecovery(confirmed: true)
+        #expect(try await subject.localIdentityStatus() == .notEnrolled)
+        #expect(await transport.calls.count == 1)
+    }
+
+    @Test("Verified retirement survives a partial local deletion, and keychain errors are sanitized")
+    func partialRetirement() async throws {
+        let store = FaultyHostedStore(enrolled, deleteFailsOnce: true)
+        let signing = RenewalIdentityFixture(existing: true)
+        let transport = HostedTransportFixture([challenge, .init(.status, authority(nativeAllowed: false))])
+        let subject = client(transport: transport, signing: signing, store: store)
+        await #expect(throws: HostedJournalError.identity(.secureStorageUnavailable)) {
+            try await subject.forgetRetiredEnrollment(confirmed: true)
+        }
+        #expect(try await store.load()?.retired == true)
+        try await subject.forgetRetiredEnrollment(confirmed: true)
+        #expect(try await store.load() == nil)
+        #expect(await transport.calls.count == 2)
+        let unreadable = client(transport: transport, store: FaultyHostedStore(nil, loadFails: true))
+        await #expect(throws: HostedJournalError.identity(.secureStorageUnavailable)) {
+            try await unreadable.forgetRetiredEnrollment(confirmed: true)
+        }
+    }
+
+    @Test("Stored identity decoding validates the owner, signer and verified retirement state")
+    func identityRoundTrip() throws {
+        #expect(try HostedJournalKeychainStore.decode(JSONEncoder().encode(enrolled)) == enrolled)
+        #expect(throws: ICloudRenewalError.secureStorageUnavailable) {
+            _ = try HostedJournalKeychainStore.decode(Data("invalid-keychain-fixture".utf8))
+        }
+        var invalid = enrolled
+        invalid.pendingTicketDigest = "invalid"
+        #expect(throws: ICloudRenewalError.secureStorageUnavailable) {
+            _ = try HostedJournalKeychainStore.decode(JSONEncoder().encode(invalid))
+        }
+        invalid = enrolled
+        invalid.retired = true
+        #expect(throws: ICloudRenewalError.secureStorageUnavailable) {
+            _ = try HostedJournalKeychainStore.decode(JSONEncoder().encode(invalid))
+        }
+    }
+
+    @Test("Hosted HTTP execution rejects redirect, MIME, excessive length and unsafe server errors")
+    func httpTransportExecution() async throws {
+        let transport = HostedJournalHTTPTransport(product: .anchor, protocolClasses: [HostedHTTPProtocol.self])
+        let request = Data("{}".utf8)
+        HostedHTTPProtocol.prepare(status: 200, mime: "application/json", data: request)
+        #expect(try await transport.post(.status, body: request) == request)
+        HostedHTTPProtocol.prepare(status: 302, mime: "application/json", data: request)
+        await #expect(throws: HostedJournalError.invalidResponse) { _ = try await transport.post(.status, body: request) }
+        HostedHTTPProtocol.prepare(status: 200, mime: "text/plain", data: request)
+        await #expect(throws: HostedJournalError.invalidResponse) { _ = try await transport.post(.status, body: request) }
+        HostedHTTPProtocol.prepare(status: 200, mime: "application/json", data: request, contentLength: HostedJournalWire.maxEnvelope + 1)
+        await #expect(throws: HostedJournalError.invalidResponse) { _ = try await transport.post(.status, body: request) }
+        HostedHTTPProtocol.prepare(status: 200, mime: "application/json",
+                                   data: Data(repeating: 0x20, count: HostedJournalWire.maxEnvelope + 1))
+        await #expect(throws: HostedJournalError.invalidResponse) { _ = try await transport.post(.status, body: request) }
+        HostedHTTPProtocol.prepare(status: 409, mime: "application/json", data: Data("{\"error\":{\"code\":\"conflict\"}}".utf8))
+        await #expect(throws: HostedJournalError.server(code: "conflict", status: 409)) {
+            _ = try await transport.post(.status, body: request)
+        }
+        HostedHTTPProtocol.prepare(status: 503, mime: "text/html", data: Data("private error".utf8))
+        await #expect(throws: HostedJournalError.serviceUnavailable) {
+            _ = try await transport.post(.status, body: request)
+        }
+    }
+
+    @Test("Timestamp decoding accepts whole and fractional seconds")
+    func timestampFormats() throws {
+        struct Timestamp: Decodable { let date: Date }
+        let whole = try HostedJournalWire.decoder().decode(Timestamp.self, from: Data("{\"date\":\"2026-12-23T08:00:00Z\"}".utf8))
+        let fractional = try HostedJournalWire.decoder().decode(Timestamp.self, from: Data("{\"date\":\"2026-12-23T08:00:00.000Z\"}".utf8))
+        #expect(whole.date == fractional.date)
     }
 
     @Test("Product endpoints and safe error classification are fixed")

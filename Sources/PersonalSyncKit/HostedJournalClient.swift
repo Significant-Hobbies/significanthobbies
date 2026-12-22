@@ -91,9 +91,14 @@ struct HostedJournalIdentity: Codable, Equatable, Sendable {
     let ownerFingerprint: String
     var pendingExpiresAt: Date?
     var disabled = false
+    var pendingTicketDigest: String? = nil
+    /// Set only on a verified server response retiring this signer.
+    var retired: Bool? = nil
 
     var valid: Bool {
-        ICloudRenewalWire.isHexID(deviceID) && ICloudRenewalWire.isHexID(ownerFingerprint)
+        ICloudRenewalWire.isHexID(deviceID) && ICloudRenewalWire.isHexID(ownerFingerprint) &&
+            pendingTicketDigest.map(ICloudRenewalWire.isHexID) != false &&
+            (retired != true || disabled)
     }
     var status: HostedJournalIdentityStatus {
         if disabled { return .disabled }
@@ -153,6 +158,8 @@ enum HostedJournalWire {
             let text = try decoder.singleValueContainer().decode(String.self)
             let formatter = ISO8601DateFormatter()
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = formatter.date(from: text) { return date }
+            formatter.formatOptions = [.withInternetDateTime]
             guard let date = formatter.date(from: text) else { throw HostedJournalError.invalidResponse }
             return date
         }
@@ -215,7 +222,11 @@ public actor HostedJournalClient {
         guard ICloudRenewalWire.isHexID(ticket) else { throw HostedJournalError.invalidTicket }
         return try await exclusive {
             let previous = try await storedIdentity()
-            if let previous, previous.status != .pendingEnrollment { throw HostedJournalError.alreadyEnrolled }
+            let ticketDigest = SHA256.hash(data: Data(ticket.utf8)).map { String(format: "%02x", $0) }.joined()
+            if let previous {
+                guard previous.status == .pendingEnrollment else { throw HostedJournalError.alreadyEnrolled }
+                guard previous.pendingTicketDigest == ticketDigest else { throw HostedJournalError.enrollmentPending }
+            }
             let owner = try await tokenProvider.currentOwnerFingerprint()
             guard ICloudRenewalWire.isHexID(owner) else { throw HostedJournalError.accountMismatch }
             if let previous, previous.ownerFingerprint != owner { throw HostedJournalError.accountMismatch }
@@ -229,20 +240,30 @@ public actor HostedJournalClient {
                   ICloudRenewalWire.validAPIIdentifier(start.apiToken) else { throw HostedJournalError.invalidResponse }
             let window = try window(expiry: start.expiresAt, serverNow: start.serverNow, maximum: 600)
             if let previous, previous.deviceID != start.deviceId { throw HostedJournalError.enrollmentPending }
-            var device = HostedJournalIdentity(deviceID: start.deviceId, ownerFingerprint: owner, pendingExpiresAt: window.localExpiry)
-            try await store.save(device)
+            var device = HostedJournalIdentity(deviceID: start.deviceId, ownerFingerprint: owner,
+                                               pendingExpiresAt: window.localExpiry, pendingTicketDigest: ticketDigest)
             let token = try await tokenProvider.fetchWebToken(apiToken: start.apiToken, expectedOwnerFingerprint: owner)
             guard !token.isEmpty, token.utf16.count <= 8192 else { throw HostedJournalError.identity(.appleAuthorizationRequired) }
             try await requireOwner(device)
             try window.check()
             let signature = try await sign(purpose: "enroll", device: device, challenge: start.challenge, payload: token)
             try window.check()
+            // Persist only once all preflight checks pass. A subsequent
+            // lost finish response must be recoverable with this exact key.
+            try await store.save(device)
+            do { try window.check() }
+            catch {
+                if previous == nil { try await store.delete() }
+                throw error
+            }
             let reply: Finished = try decode(try await post(.enrollFinish, Finish(ticket: ticket, deviceId: device.deviceID,
                                                                                challenge: start.challenge, webToken: token, signature: signature)))
             guard reply.deviceId == device.deviceID, reply.authority.isValid else { throw HostedJournalError.invalidResponse }
             try await requireOwner(device)
             device.pendingExpiresAt = nil
-            device.disabled = !reply.authority.nativeAllowed
+            device.pendingTicketDigest = nil
+            device.disabled = !reply.authority.nativeAllowed || reply.authority.state == .cancelled
+            if device.disabled { device.retired = true }
             try await store.save(device)
             return reply.authority
         }
@@ -259,52 +280,79 @@ public actor HostedJournalClient {
     public func request(_ operation: HostedJournalOperation, payload data: Data, confirmed: Bool = false) async throws -> Data {
         if operation.requiresConfirmation && !confirmed { throw HostedJournalError.confirmationRequired }
         let payload = try HostedJournalWire.payloadString(data)
-        return try await exclusive {
-            guard var device = try await storedIdentity() else { throw HostedJournalError.enrollmentRequired }
-            if device.pendingExpiresAt != nil && operation != .status && operation != .revoke {
-                throw HostedJournalError.enrollmentPending
-            }
-            if device.disabled && operation != .status && operation != .revoke {
-                throw HostedJournalError.nativeAccessDisabled
-            }
-            // Disable locally before attempting remote revocation, even if
-            // the network or original Apple Account is unavailable.
-            if operation == .revoke {
-                device.disabled = true
-                try await store.save(device)
-            } else { try await requireOwner(device) }
-            let challenge: Challenge = try decode(try await post(.challenge, ChallengeRequest(deviceId: device.deviceID, purpose: operation.rawValue)))
-            guard ICloudRenewalWire.validChallenge(challenge.challenge) else { throw HostedJournalError.invalidResponse }
-            let window = try window(expiry: challenge.expiresAt, serverNow: challenge.serverNow, maximum: 300)
-            if operation != .revoke { try await requireOwner(device) }
-            let signature = try await sign(purpose: operation.rawValue, device: device, challenge: challenge.challenge, payload: payload)
-            try window.check()
-            let result = try await post(HostedJournalEndpoint(operation: operation), Signed(deviceId: device.deviceID,
-                                                        challenge: challenge.challenge, payload: payload, signature: signature))
-            if operation != .revoke { try await requireOwner(device) }
-            if [.status, .activate, .abort, .revoke].contains(operation) {
-                let authority = try decodeAuthority(result)
-                if operation == .abort, authority.state != .cancelled { throw HostedJournalError.invalidResponse }
-                if operation == .revoke, authority.nativeAllowed { throw HostedJournalError.invalidResponse }
-                device.pendingExpiresAt = nil
-                device.disabled = device.disabled || !authority.nativeAllowed || authority.state == .cancelled
-                try await store.save(device)
-            }
-            return result
+        return try await exclusive { try await requestLocked(operation, payload: payload) }
+    }
+
+    private func requestLocked(_ operation: HostedJournalOperation, payload: String) async throws -> Data {
+        guard var device = try await storedIdentity() else { throw HostedJournalError.enrollmentRequired }
+        if device.pendingExpiresAt != nil && operation != .status && operation != .revoke {
+            throw HostedJournalError.enrollmentPending
         }
+        if device.disabled && operation != .status && operation != .revoke {
+            throw HostedJournalError.nativeAccessDisabled
+        }
+        // Disable locally before attempting remote revocation, even if
+        // the network or original Apple Account is unavailable.
+        if operation == .revoke {
+            device.disabled = true
+            try await store.save(device)
+        } else { try await requireOwner(device) }
+        let challenge: Challenge
+        do {
+            challenge = try decode(try await post(.challenge, ChallengeRequest(deviceId: device.deviceID, purpose: operation.rawValue)))
+        } catch let error as HostedJournalError {
+            // Status challenge rejection is definitive: the service returns
+            // busy while pending proof could still complete.
+            if operation == .status, case .server(code: "invalid_device", _) = error {
+                device.pendingExpiresAt = nil
+                device.pendingTicketDigest = nil
+                device.disabled = true
+                device.retired = true
+                try await store.save(device)
+            }
+            throw error
+        }
+        guard ICloudRenewalWire.validChallenge(challenge.challenge) else { throw HostedJournalError.invalidResponse }
+        let window = try window(expiry: challenge.expiresAt, serverNow: challenge.serverNow, maximum: 300)
+        if operation != .revoke { try await requireOwner(device) }
+        let signature = try await sign(purpose: operation.rawValue, device: device, challenge: challenge.challenge, payload: payload)
+        try window.check()
+        let result = try await post(HostedJournalEndpoint(operation: operation), Signed(deviceId: device.deviceID,
+                                                    challenge: challenge.challenge, payload: payload, signature: signature))
+        if operation != .revoke { try await requireOwner(device) }
+        if [.status, .activate, .abort, .revoke].contains(operation) {
+            let authority = try decodeAuthority(result)
+            if operation == .abort, authority.state != .cancelled { throw HostedJournalError.invalidResponse }
+            if operation == .revoke, authority.nativeAllowed { throw HostedJournalError.invalidResponse }
+            device.pendingExpiresAt = nil
+            device.pendingTicketDigest = nil
+            let retired = !authority.nativeAllowed || authority.state == .cancelled
+            device.disabled = device.disabled || retired
+            if retired { device.retired = true }
+            try await store.save(device)
+        }
+        return result
     }
 
     /// After the server positively confirms cancellation or native grant
-    /// revocation, the app may clear only the retired native identity. This
-    /// cannot change the hosted journal's authority or re-enable iCloud.
+    /// revocation, the app may clear only the retired native identity.
+    /// Durable retirement is retained until both local deletions succeed.
     public func forgetRetiredEnrollment(confirmed: Bool) async throws {
         guard confirmed else { throw HostedJournalError.confirmationRequired }
-        guard let original = try await storedIdentity() else { throw HostedJournalError.enrollmentRequired }
-        let current = try await authority()
-        guard current.state == .cancelled || !current.nativeAllowed else { throw HostedJournalError.enrollmentPending }
         try await exclusive {
-            guard let device = try await storedIdentity(), device.deviceID == original.deviceID,
-                  device.ownerFingerprint == original.ownerFingerprint, device.disabled else { throw HostedJournalError.enrollmentPending }
+            guard let original = try await storedIdentity() else { throw HostedJournalError.enrollmentRequired }
+            try await requireOwner(original)
+            if original.retired != true {
+                do {
+                    let current = try decodeAuthority(await requestLocked(.status, payload: "{}"))
+                    guard current.state == .cancelled || !current.nativeAllowed else { throw HostedJournalError.enrollmentPending }
+                } catch let error as HostedJournalError {
+                    guard case .server(code: "invalid_device", _) = error else { throw error }
+                }
+            }
+            guard let device = try await storedIdentity(), device.retired == true else {
+                throw HostedJournalError.enrollmentPending
+            }
             try await requireOwner(device)
             try await signingIdentity.delete()
             try await store.delete()
@@ -322,7 +370,7 @@ public actor HostedJournalClient {
         try await exclusive {
             guard var device = try await storedIdentity() else { return }
             try await requireOwner(device)
-            if let expiry = device.pendingExpiresAt, expiry.addingTimeInterval(180) > now() {
+            if !device.disabled, let expiry = device.pendingExpiresAt, expiry.addingTimeInterval(180) > now() {
                 throw HostedJournalError.enrollmentPending
             }
             device.disabled = true

@@ -119,6 +119,10 @@ actor HostedJournalKeychainStore: HostedJournalIdentityStore {
 
     func load() throws -> HostedJournalIdentity? {
         guard let data = try item.read() else { return nil }
+        return try Self.decode(data)
+    }
+
+    static func decode(_ data: Data) throws -> HostedJournalIdentity {
         guard let identity = try? JSONDecoder().decode(HostedJournalIdentity.self, from: data), identity.valid else {
             throw ICloudRenewalError.secureStorageUnavailable
         }
