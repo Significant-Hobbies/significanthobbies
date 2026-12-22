@@ -78,7 +78,7 @@ final class HostedJournalHTTPTransport: HostedJournalTransport {
             "consent_changed", "unauthorized", "insufficient_scope", "conflict", "migration_conflict", "invalid_manifest",
             "busy", "indeterminate", "unavailable", "upstream_error", "reconnect_required", "authority_changed",
             "not_found", "unsupported", "rate_limited", "device_limit", "expired", "invalid_record",
-            "too_many_records", "execution_unconfirmed"]
+            "too_many_records", "execution_unconfirmed", "protected_record", "reference_missing"]
         guard let response = try? JSONDecoder().decode(Failure.self, from: data),
               let code = response.error?.code ?? response.code, safeCodes.contains(code) else {
             return status >= 500 ? .serviceUnavailable : .invalidResponse

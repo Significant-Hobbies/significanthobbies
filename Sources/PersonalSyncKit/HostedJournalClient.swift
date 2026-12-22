@@ -24,10 +24,10 @@ public struct HostedJournalAuthority: Codable, Equatable, Sendable {
 /// Semantic transport actions. Product-specific record and receipt schemas
 /// belong to the consuming application, not this identity transport.
 public enum HostedJournalOperation: String, Sendable {
-    case status, stage, activate, commit, changes, abort, revoke, erase
+    case status, stage, activate, commit, changes, abort, revoke, erase, semantic
     case authorizeMcp = "authorize-mcp"
 
-    fileprivate var requiresConfirmation: Bool { [.activate, .abort, .revoke, .erase, .authorizeMcp].contains(self) }
+    fileprivate var requiresConfirmation: Bool { [.activate, .abort, .revoke, .erase, .authorizeMcp, .semantic].contains(self) }
 }
 
 public enum HostedJournalError: LocalizedError, Equatable, Sendable {
@@ -70,6 +70,8 @@ public enum HostedJournalError: LocalizedError, Equatable, Sendable {
             case "busy": "Another journal change is in progress. Try again shortly."
             case "reconnect_required": "Reconnect the original journal before completing setup."
             case "authority_changed", "consent_changed": "Journal authority or consent changed. Refresh the connection before continuing."
+            case "protected_record": "This protected journal record requires an action in the native app."
+            case "reference_missing": "A required journal or planner record could not be found."
             default: "The hosted journal could not complete this request."
             }
         }
@@ -126,6 +128,7 @@ enum HostedJournalEndpoint: String, Sendable {
     case revoke = "/icloud/hosted/revoke"
     case erase = "/icloud/hosted/erase"
     case authorizeMcp = "/icloud/hosted/authorize-mcp"
+    case semantic = "/icloud/hosted/semantic"
 
     init(operation: HostedJournalOperation) throws {
         guard let endpoint = Self(rawValue: "/icloud/hosted/" + operation.rawValue) else { throw HostedJournalError.invalidPayload }
