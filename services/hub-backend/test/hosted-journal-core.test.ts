@@ -193,6 +193,30 @@ describe("isolated encrypted journal core", () => {
     await expect(store.read(current, "item", "a")).rejects.toMatchObject({ code: "unavailable" });
   });
 
+  it("erases only an exact exported projection, returns the frozen receipt, and never restores a previous source", async () => {
+    const principal = owner("fixture-nine", "9");
+    const { store, replica, epoch, staged } = await qualify(principal, migration("a"));
+    const first = staged.records[0]!;
+    const old = await store.authority(principal);
+    const oldExport = { sequence: old.sequence, ...await store.snapshotManifest(old) };
+    await replica.commit(principal, { epoch, requestId: crypto.randomUUID(), mutations: [
+      { kind: "item", id: first.id, expectedVersion: first.version, payload: payload("New edit") },
+    ] }, authorize);
+    const current = await store.authority(principal);
+    await expect(store.eraseActive(current, oldExport)).rejects.toMatchObject({ code: "conflict" });
+    const manifest = { sequence: current.sequence, ...await store.snapshotManifest(current) };
+    const frozen = await store.eraseActive(current, manifest);
+    expect(frozen).toMatchObject({ state: "frozen", nativeAllowed: false, mcpAllowed: false, sequence: 3 });
+    expect(await store.eraseActive(await store.authority(principal), manifest)).toEqual(frozen);
+    for (const table of ["hosted_records", "hosted_changes", "hosted_receipts"]) {
+      const count = await env.DB.prepare(`SELECT count(*) AS count FROM ${table} WHERE owner_id=?`)
+        .bind(current.owner_id).first<{ count: number }>();
+      expect(count?.count).toBe(0);
+    }
+    await expect(store.prepare(principal, migration("b"))).rejects.toMatchObject({ code: "conflict" });
+    await expect(replica.changes(principal, { epoch, cursor: 0, limit: 20 }, authorize)).rejects.toMatchObject({ code: "unavailable" });
+  });
+
   it("purges aborted staging data and keeps authority epochs and recovery distinct", async () => {
     const principal = owner("fixture-six", "f");
     const { store, replica } = journal();

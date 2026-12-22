@@ -249,6 +249,26 @@ export class HostedStore<K extends string> {
     );
   }
 
+  /** Digest of the complete current projection, including tombstones. The
+   * caller must use the owner guard before exposing or acting on this digest. */
+  async snapshotManifest(owner: Owner) {
+    let after = { kind: '', id: '' };
+    const lines: string[] = [];
+    while (lines.length <= MAX_RECORDS) {
+      const page = await this.manifestPage(owner, after);
+      for (const record of page) {
+        lines.push(`${record.kind}\t${record.id}\t${record.modifiedAt}\t${record.payloadHash}\n`);
+      }
+      const last = page.at(-1);
+      if (!last || page.length < 200) break;
+      after = { kind: last.kind, id: last.id };
+    }
+    if (lines.length !== owner.record_count) {
+      throw new HostedJournalError('conflict', 'The complete journal projection could not be verified.');
+    }
+    return { count: lines.length, digest: await sha256(lines.join('')) };
+  }
+
   async changes(owner: Owner, cursor: number) {
     if (cursor !== 0) {
       const boundary = await this.db
@@ -448,6 +468,40 @@ export class HostedStore<K extends string> {
       ),
       update,
     ]);
+  }
+
+  /** Terminal hosted erasure after a product verifies native consent and
+   * the exact exported projection. Keep the authority fence permanently. */
+  async eraseActive(owner: Owner, expected: { sequence: number; count: number; digest: string }) {
+    if (owner.state === 'frozen' && owner.record_count === 0 && !owner.native_allowed && !owner.mcp_allowed &&
+        owner.sequence === expected.sequence && owner.manifest_count === expected.count && owner.manifest_digest === expected.digest) {
+      await this.assertUnchanged(owner);
+      return authorityResult(owner);
+    }
+    if (owner.state !== 'active' || owner.sequence !== expected.sequence) {
+      throw new HostedJournalError('conflict', 'The hosted journal changed since its export.');
+    }
+    const manifest = await this.snapshotManifest(owner);
+    if (manifest.count !== expected.count || manifest.digest !== expected.digest) {
+      throw new HostedJournalError('conflict', 'The exported journal projection did not match.');
+    }
+    const hash = await sha256(canonicalJson(expected));
+    const guard = await this.receiptGuard(owner, `erase:${owner.epoch}`, { hash, result: true });
+    const update = this.db.prepare(`UPDATE hosted_authorities SET state = 'frozen', native_allowed = 0, mcp_allowed = 0,
+      consent_revision = consent_revision + 1, native_revision = native_revision + 1, record_count = 0,
+      manifest_count = ?, manifest_digest = ? WHERE ${ownerGuard}`)
+      .bind(expected.count, expected.digest, ...guardValues(owner));
+    await this.db.batch([
+      guard,
+      ...['hosted_changes', 'hosted_records', 'hosted_receipts'].map(table =>
+        this.db.prepare(`DELETE FROM ${table} WHERE owner_id = ?`).bind(owner.owner_id)),
+      update,
+    ]);
+    const current = await this.readOwner(owner.owner_id);
+    if (!current || current.state !== 'frozen') {
+      throw new HostedJournalError('execution_unconfirmed', 'The hosted erasure could not be confirmed.');
+    }
+    return authorityResult(current);
   }
 
   async reauthorizeNative(owner: Owner, expectedNativeRevision: number, recoveryId: string) {

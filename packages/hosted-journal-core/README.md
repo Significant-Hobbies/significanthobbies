@@ -44,6 +44,12 @@ in-flight requests cannot commit using an obsolete authorization decision.
   offline conflict handling. Activating hosted mode requires a verified source
   and the user's migration approval. Native and MCP revocation disable their
   respective grants while the hosted authority remains selected.
+- Erasure is terminal. After an explicit export and fresh owner consent, compare
+  the current sequence, exact count and digest, then atomically erase records,
+  historical changes and payload-bearing receipts. Retain the frozen authority
+  and minimal export receipt so a lost acknowledgement cannot enable a stale
+  source or overwrite a different snapshot. Product storage backup retention
+  and recovery behavior remain part of the product’s deletion policy.
 
 Tests run an isolated D1 database with synthetic records. No product data,
 credential or deployment is required to run them.

@@ -3,7 +3,6 @@ import {
   type HostedPrincipal, type HostedRecord, type StageInput, type NativeCommitInput,
   type ManifestInput, type ChangesInput, validateBatch, validUUID,
 } from './contract';
-import { sha256 } from './crypto';
 import { authorityResult, type HostedStore, newRecord, type Owner } from './store';
 
 /** The product's private RPC boundary checks the specific native grant.
@@ -70,21 +69,11 @@ export class HostedReplicaSync<K extends string> {
     if (owner.record_count !== input.count) {
       throw new HostedJournalError('conflict', 'The staged snapshot count does not match.');
     }
-    let after = { kind: '', id: '' };
-    const lines: string[] = [];
-    while (lines.length <= MAX_RECORDS) {
-      const page = await this.store.manifestPage(owner, after);
-      for (const record of page) {
-        lines.push(`${record.kind}\t${record.id}\t${record.modifiedAt}\t${record.payloadHash}\n`);
-      }
-      const last = page.at(-1);
-      if (!last || page.length < 200) break;
-      after = { kind: last.kind, id: last.id };
-    }
+    const manifest = await this.store.snapshotManifest(owner);
     const required = await Promise.all(this.store.policy.requiredRecords.map(
       key => this.store.read(owner, key.kind, key.id),
     ));
-    if (lines.length !== input.count || (await sha256(lines.join(''))) !== input.digest || required.some(record => !record?.payload)) {
+    if (manifest.count !== input.count || manifest.digest !== input.digest || required.some(record => !record?.payload)) {
       throw new HostedJournalError('conflict', 'The complete staged snapshot could not be verified.');
     }
     await this.graph?.snapshot?.(owner, this.store);
