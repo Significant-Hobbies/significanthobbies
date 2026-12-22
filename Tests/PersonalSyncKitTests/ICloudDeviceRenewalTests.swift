@@ -1135,6 +1135,12 @@ struct HostedJournalClientTests {
             """)
     }
 
+    private func pinnedStart(_ owner: String) -> HostedTransportFixture.Step {
+        .init(.enrollStart, """
+            {"deviceId":"\(device)","challenge":"\(nonce)","expiresAt":"\(expiry)","serverNow":"\(now)","apiToken":"fixture-public-api","appleOwnerFingerprint":"\(owner)"}
+            """)
+    }
+
     private func finish(state: String = "staging") -> HostedTransportFixture.Step {
         .init(.enrollFinish, "{\"deviceId\":\"\(device)\",\"authority\":\(authority(state: state))}")
     }
@@ -1194,6 +1200,65 @@ struct HostedJournalClientTests {
         #expect(try await subject.localIdentityStatus() == .enrolled)
         #expect(await signing.preparations == 1)
         #expect(await token.apiIdentifiers.count == 1)
+    }
+
+    @Test("A verified setup ticket fences the native source before remote finish, and aborted fence preparation can retry")
+    func enrollmentFence() async throws {
+        let transport = HostedTransportFixture([pinnedStart(fixtureOwnerFingerprint), pinnedStart(fixtureOwnerFingerprint), finish()])
+        let token = RenewalTokenFixture(["first-fixture-token", "retry-fixture-token"])
+        let store = HostedIdentityFixture()
+        let subject = client(transport: transport, token: token, signing: RenewalIdentityFixture(), store: store)
+        await #expect(throws: HostedJournalError.serviceUnavailable) {
+            _ = try await subject.enroll(ticket: ticket, confirmed: true) { id in
+                #expect(id == device)
+                #expect(await store.load()?.status == .pendingEnrollment)
+                #expect(await transport.calls.map(\.endpoint) == [.enrollStart])
+                throw HostedJournalError.serviceUnavailable
+            }
+        }
+        #expect(try await subject.localDeviceID() == device)
+        let result = try await subject.enroll(ticket: ticket, confirmed: true) { id in
+            #expect(id == device)
+            #expect(await store.load()?.status == .pendingEnrollment)
+            #expect(await transport.calls.map(\.endpoint) == [.enrollStart,.enrollStart])
+        }
+        #expect(result.state == .staging)
+        #expect(try await subject.localDeviceID() == device)
+        #expect(await transport.calls.map(\.endpoint) == [.enrollStart,.enrollStart,.enrollFinish])
+    }
+
+    @Test("A wrong or unpinned ticket cannot fence another Apple account's source")
+    func wrongEnrollmentFenceOwner() async throws {
+        for response in [start,pinnedStart(String(repeating: "e", count: 64))] {
+            let transport = HostedTransportFixture([response])
+            let store = HostedIdentityFixture()
+            let subject = client(transport: transport, signing: RenewalIdentityFixture(), store: store)
+            await #expect(throws: HostedJournalError.accountMismatch) {
+                _ = try await subject.enroll(ticket: ticket, confirmed: true) { _ in
+                    Issue.record("Unverified ticket reached the native source fence")
+                }
+            }
+            #expect(await store.load() == nil)
+            #expect(await transport.calls.map(\.endpoint) == [.enrollStart])
+        }
+    }
+
+    @Test("An Apple account change after the durable fence preserves its pending signer and prevents finish")
+    func ownerChangeAfterFence() async throws {
+        let transport = HostedTransportFixture([pinnedStart(fixtureOwnerFingerprint)])
+        let token = RenewalTokenFixture(["first-fixture-token"])
+        let store = HostedIdentityFixture()
+        let subject = client(transport: transport, token: token, signing: RenewalIdentityFixture(), store: store)
+        await #expect(throws: HostedJournalError.accountMismatch) {
+            _ = try await subject.enroll(ticket: ticket, confirmed: true) { _ in
+                await token.switchOwner(String(repeating: "e", count: 64))
+            }
+        }
+        #expect(await store.load()?.status == .pendingEnrollment)
+        await #expect(throws: HostedJournalError.accountMismatch) { _ = try await subject.localDeviceID() }
+        #expect(await transport.calls.map(\.endpoint) == [.enrollStart])
+        await token.switchOwner(fixtureOwnerFingerprint)
+        #expect(try await subject.localDeviceID() == device)
     }
 
     @Test("A transport interruption does not regenerate or automatically replay the durable application request")
