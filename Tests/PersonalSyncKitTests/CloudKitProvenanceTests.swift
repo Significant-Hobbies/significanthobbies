@@ -33,5 +33,38 @@ import Testing
         let merge = MirrorMerge.merge(local: [owned], remote: [unowned])
         #expect(merge.toPush == [owned])
     }
+
+    @Test(arguments: [Data("private annotation".utf8), Data(), nil])
+    func encryptedPayloadRoundTrips(_ payload: Data?) throws {
+        let cloud = CKRecord(recordType: "PrivateAnnotation", recordID: CKRecord.ID(recordName: "synthetic"))
+        let value = MirrorRecord(name: "synthetic", modifiedAt: .now, payload: payload, appendOnly: true)
+        try CloudKitMirrorTransport.populate(cloud, from: value, payloadProtection: .encrypted)
+        #expect(cloud["payload"] == nil)
+        #expect(cloud.encryptedValues["encryptedPayload"] is Data)
+        #expect(CloudKitMirrorTransport.decodeRecord(cloud, payloadProtection: .encrypted) == value)
+        #expect(CloudKitMirrorTransport.decodeRecord(cloud) == nil)
+        #expect(throws: MirrorSyncError.self) { try CloudKitMirrorTransport.populate(cloud, from: value) }
+
+        let tombstone = MirrorRecord(name: value.name, modifiedAt: .now, payload: nil, appendOnly: true)
+        try CloudKitMirrorTransport.populate(cloud, from: tombstone, payloadProtection: .encrypted)
+        #expect(CloudKitMirrorTransport.decodeRecord(cloud, payloadProtection: .encrypted) == tombstone)
+    }
+
+    @Test func encryptedPayloadRejectsLegacyAndMalformedValues() throws {
+        let cloud = CKRecord(recordType: "PrivateAnnotation", recordID: CKRecord.ID(recordName: "synthetic"))
+        let value = MirrorRecord(name: "synthetic", modifiedAt: .now, payload: Data("legacy".utf8))
+        try CloudKitMirrorTransport.populate(cloud, from: value)
+        #expect(CloudKitMirrorTransport.decodeRecord(cloud, payloadProtection: .encrypted) == nil)
+        #expect(throws: MirrorSyncError.self) {
+            try CloudKitMirrorTransport.populate(cloud, from: value, payloadProtection: .encrypted)
+        }
+        cloud["payload"] = nil
+        #expect(CloudKitMirrorTransport.decodeRecord(cloud, payloadProtection: .encrypted) == nil)
+        for invalid in ["{}", "{\"version\":2,\"deleted\":true}", "{\"version\":1,\"deleted\":false}",
+                        "{\"version\":1,\"deleted\":true,\"payload\":\"eA==\"}"] {
+            cloud.encryptedValues["encryptedPayload"] = Data(invalid.utf8) as CKRecordValue
+            #expect(CloudKitMirrorTransport.decodeRecord(cloud, payloadProtection: .encrypted) == nil)
+        }
+    }
 }
 #endif
