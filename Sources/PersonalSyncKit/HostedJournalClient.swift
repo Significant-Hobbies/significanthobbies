@@ -285,6 +285,7 @@ public actor HostedJournalClient {
                 throw error
             }
             if let beforeFinish {
+                try await requireOwner(device)
                 try await beforeFinish(device.deviceID)
                 // The callback may have created durable migration state. Keep
                 // its signer even if the account changes or challenge expires.

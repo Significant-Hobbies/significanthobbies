@@ -1004,9 +1004,16 @@ struct ICloudDeviceExecutionTests {
 }
 private actor HostedIdentityFixture: HostedJournalIdentityStore {
     private var value: HostedJournalIdentity?
-    init(_ value: HostedJournalIdentity? = nil) { self.value = value }
+    private let didSave: (@Sendable () async -> Void)?
+    init(_ value: HostedJournalIdentity? = nil, didSave: (@Sendable () async -> Void)? = nil) {
+        self.value = value
+        self.didSave = didSave
+    }
     func load() -> HostedJournalIdentity? { value }
-    func save(_ identity: HostedJournalIdentity) { value = identity }
+    func save(_ identity: HostedJournalIdentity) async {
+        value = identity
+        await didSave?()
+    }
     func delete() { value = nil }
 }
 
@@ -1259,6 +1266,21 @@ struct HostedJournalClientTests {
         #expect(await transport.calls.map(\.endpoint) == [.enrollStart])
         await token.switchOwner(fixtureOwnerFingerprint)
         #expect(try await subject.localDeviceID() == device)
+    }
+
+    @Test("An account change while saving the pending signer blocks the source fence itself")
+    func ownerChangeBeforeFence() async throws {
+        let transport = HostedTransportFixture([pinnedStart(fixtureOwnerFingerprint)])
+        let token = RenewalTokenFixture(["first-fixture-token"])
+        let store = HostedIdentityFixture(didSave: { await token.switchOwner(String(repeating: "e", count: 64)) })
+        let subject = client(transport: transport, token: token, signing: RenewalIdentityFixture(), store: store)
+        await #expect(throws: HostedJournalError.accountMismatch) {
+            _ = try await subject.enroll(ticket: ticket, confirmed: true) { _ in
+                Issue.record("Changed Apple Account reached the native source fence")
+            }
+        }
+        #expect(await store.load()?.status == .pendingEnrollment)
+        #expect(await transport.calls.map(\.endpoint) == [.enrollStart])
     }
 
     @Test("A transport interruption does not regenerate or automatically replay the durable application request")
