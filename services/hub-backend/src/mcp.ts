@@ -1,3 +1,4 @@
+import { isLegacyAnchorFenced } from "./anchor-legacy-guard";
 import { AuthenticatedUser, Domain, HttpError, isDomain, requireObject } from "./contracts";
 import { getCalorieRecords, getCalorieToday } from "./calorie";
 import { getToday } from "./domains";
@@ -72,7 +73,10 @@ export async function handleMcp(
       instructions: "Read-only access to the owner's personal applications and retained data domains. Never claim to mutate source data.",
     });
   }
-  if (body.method === "tools/list") return mcpResult(body.id, { tools: TOOLS });
+  if (body.method === "tools/list") {
+    const excluded=await isLegacyAnchorFenced(env,user.id).catch(()=>true);
+    return mcpResult(body.id,{tools:excluded?TOOLS.filter(tool=>tool.name!=="anchor_get_sessions"):TOOLS});
+  }
   if (body.method === "tools/call") {
     try {
       const params = requireObject(body.params, "params");

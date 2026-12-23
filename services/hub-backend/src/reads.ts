@@ -1,3 +1,4 @@
+import { isLegacyAnchorFenced, requireLegacyAnchorAvailable } from "./anchor-legacy-guard";
 import { Domain, HttpError, isDomain } from "./contracts";
 import { tableForDomain } from "./sync";
 
@@ -73,6 +74,7 @@ export async function getDomainRecords(
   domain: Domain,
   query: ReadQuery,
 ) {
+  await requireLegacyAnchorAvailable(env,userId,domain);
   const table = tableForDomain(domain);
   const where = ["user_id = ?", "deleted_at IS NULL"];
   const bindings: unknown[] = [userId];
@@ -110,6 +112,7 @@ export async function getDomainRecords(
       .bind(...bindings)
       .first<{ total: number }>(),
   ]);
+  await requireLegacyAnchorAvailable(env,userId,domain);
   const count = Number(total?.total ?? 0);
   return {
     domain,
@@ -139,38 +142,43 @@ export async function getLifeEvents(env: Env, userId: string, url: URL) {
   if (domainValue && !isDomain(domainValue) && domainValue !== "calorie") {
     throw new HttpError(400, "invalid_domain", "domain is not supported");
   }
-  const where = ["user_id = ?"];
-  const bindings: unknown[] = [userId];
-  if (domainValue) {
-    where.push("domain = ?");
-    bindings.push(domainValue);
-  }
-  if (query.start) {
-    where.push("occurred_at >= ?");
-    bindings.push(query.start);
-  }
-  if (query.end) {
-    where.push("occurred_at <= ?");
-    bindings.push(query.end);
-  }
-  if (query.q) {
-    where.push("summary LIKE ? ESCAPE '\\'");
-    bindings.push(`%${escapeLike(query.q)}%`);
-  }
-  const predicate = where.join(" AND ");
-  const [events, total] = await Promise.all([
-    env.DB.prepare(
-      `SELECT id, domain, event_type, entity_id, occurred_at, recorded_at, actor, summary
+  if(domainValue==="anchor")await requireLegacyAnchorAvailable(env,userId,domainValue);
+  const initiallyExcluded=!domainValue&&await isLegacyAnchorFenced(env,userId).catch(()=>true);
+  const read=async(excludeAnchor:boolean)=>{
+    const where = ["user_id = ?"];
+    const bindings:unknown[]=[userId];
+    if(excludeAnchor)where.push("domain!='anchor'");
+    if (domainValue) {
+      where.push("domain = ?");
+      bindings.push(domainValue);
+    }
+    if (query.start) {
+      where.push("occurred_at >= ?");
+      bindings.push(query.start);
+    }
+    if (query.end) {
+      where.push("occurred_at <= ?");
+      bindings.push(query.end);
+    }
+    if (query.q) {
+      where.push("summary LIKE ? ESCAPE '\\'");
+      bindings.push(`%${escapeLike(query.q)}%`);
+    }
+    const predicate = where.join(" AND ");
+    return Promise.all([
+      env.DB.prepare(`SELECT id, domain, event_type, entity_id, occurred_at, recorded_at, actor, summary
        FROM life_events WHERE ${predicate}
-       ORDER BY occurred_at DESC, recorded_at DESC, id DESC
-       LIMIT ? OFFSET ?`,
-    )
-      .bind(...bindings, query.limit, query.offset)
-      .all<EventRow>(),
-    env.DB.prepare(`SELECT COUNT(*) AS total FROM life_events WHERE ${predicate}`)
-      .bind(...bindings)
-      .first<{ total: number }>(),
-  ]);
+       ORDER BY occurred_at DESC, recorded_at DESC, id DESC LIMIT ? OFFSET ?`)
+        .bind(...bindings,query.limit,query.offset).all<EventRow>(),
+      env.DB.prepare(`SELECT COUNT(*) AS total FROM life_events WHERE ${predicate}`)
+        .bind(...bindings).first<{total:number}>(),
+    ]);
+  };
+  let [events,total]=await read(initiallyExcluded);
+  if(domainValue==="anchor")await requireLegacyAnchorAvailable(env,userId,domainValue);
+  if(!initiallyExcluded&&!domainValue&&await isLegacyAnchorFenced(env,userId).catch(()=>true)) {
+    [events,total]=await read(true);
+  }
   const count = Number(total?.total ?? 0);
   return {
     source: "personal-platform",

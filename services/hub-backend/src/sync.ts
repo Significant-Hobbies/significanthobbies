@@ -1,3 +1,4 @@
+import { requireLegacyAnchorAvailable, withLegacyAnchorWrite } from "./anchor-legacy-guard";
 import {
   AppliedChange,
   ConflictChange,
@@ -29,6 +30,7 @@ interface StoredRecordRow {
 }
 
 interface DuplicateRow {
+  domain: Domain;
   record_id: string;
   result_version: number;
   cursor: number;
@@ -57,19 +59,15 @@ export async function pushMutations(
   userId: string,
   request: PushRequest,
 ): Promise<PushResult[]> {
-  await registerDevice(env, userId, request.deviceId);
-  const results: PushResult[] = [];
-  for (const mutation of request.mutations) {
-    const applied = await applyMutation(
-      env,
-      userId,
-      request.domain,
-      request.deviceId,
-      mutation,
-    );
-    results.push(applied.result);
-  }
-  return results;
+  return withLegacyAnchorWrite(env,userId,request.domain,async()=>{
+    await registerDevice(env,userId,request.deviceId);
+    const results:PushResult[]=[];
+    for(const mutation of request.mutations) {
+      const applied=await applyMutationCore(env,userId,request.domain,request.deviceId,mutation);
+      results.push(applied.result);
+    }
+    return results;
+  });
 }
 
 export async function applyMutation(
@@ -80,7 +78,13 @@ export async function applyMutation(
   mutation: Mutation,
   audit?: ActionAudit,
 ): Promise<AppliedMutation> {
-  const duplicate = await findDuplicate(env, userId, mutation.idempotencyKey);
+  return withLegacyAnchorWrite(env,userId,domain,()=>applyMutationCore(env,userId,domain,deviceId,mutation,audit));
+}
+
+async function applyMutationCore(
+  env:Env,userId:string,domain:Domain,deviceId:string,mutation:Mutation,audit?:ActionAudit,
+):Promise<AppliedMutation>{
+  const duplicate = await findDuplicate(env, userId, domain, mutation.idempotencyKey);
   if (duplicate) {
     return {
       result: duplicateResult(mutation, duplicate),
@@ -235,7 +239,7 @@ export async function applyMutation(
       };
     }
   } catch (error) {
-    const accepted = await findDuplicate(env, userId, mutation.idempotencyKey);
+    const accepted = await findDuplicate(env, userId, domain, mutation.idempotencyKey);
     if (accepted) {
       return {
         result: duplicateResult(mutation, accepted),
@@ -274,6 +278,7 @@ export async function pullChanges(
   domain: Domain,
   cursor: number,
 ): Promise<{ changes: unknown[]; cursor: number; hasMore: boolean }> {
+  await requireLegacyAnchorAvailable(env,userId,domain);
   const result = await env.DB.prepare(
     `SELECT cursor, change_id AS changeId, domain, record_id AS id, operation,
             version, occurred_at AS occurredAt, recorded_at AS recordedAt,
@@ -296,6 +301,7 @@ export async function pullChanges(
       originDeviceId: string;
       payloadJson: string;
     }>();
+  await requireLegacyAnchorAvailable(env,userId,domain);
   const hasMore = result.results.length > 500;
   const page = result.results.slice(0, 500).map(({ payloadJson, ...row }) => ({
     ...row,
@@ -314,7 +320,10 @@ export async function getRecord(
   domain: Domain,
   id: string,
 ): Promise<StoredRecordRow | null> {
-  return getStoredRecord(env, TABLES[domain], userId, id);
+  await requireLegacyAnchorAvailable(env,userId,domain);
+  const row=await getStoredRecord(env,TABLES[domain],userId,id);
+  await requireLegacyAnchorAvailable(env,userId,domain);
+  return row;
 }
 
 export function tableForDomain(domain: Domain): string {
@@ -349,16 +358,21 @@ async function getStoredRecord(
 async function findDuplicate(
   env: Env,
   userId: string,
+  domain: Domain,
   idempotencyKey: string,
 ): Promise<DuplicateRow | null> {
-  return env.DB.prepare(
-    `SELECT i.record_id, i.result_version, c.cursor
+  const duplicate = await env.DB.prepare(
+    `SELECT i.domain, i.record_id, i.result_version, c.cursor
      FROM idempotency_keys i
      JOIN sync_changes c ON c.change_id = i.change_id
      WHERE i.user_id = ?1 AND i.idempotency_key = ?2`,
   )
     .bind(userId, idempotencyKey)
     .first<DuplicateRow>();
+  if (duplicate && duplicate.domain !== domain) {
+    throw new HttpError(409, "idempotency_key_reused", "the idempotency key belongs to another domain");
+  }
+  return duplicate;
 }
 
 function duplicateResult(mutation: Mutation, duplicate: DuplicateRow): AppliedChange {
