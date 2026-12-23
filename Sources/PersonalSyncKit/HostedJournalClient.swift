@@ -1,4 +1,4 @@
-#if os(iOS) || os(macOS)
+#if os(iOS) || os(macOS) || os(watchOS)
 import CryptoKit
 import Foundation
 
@@ -95,6 +95,7 @@ struct HostedJournalIdentity: Codable, Equatable, Sendable {
     var pendingExpiresAt: Date?
     var disabled = false
     var pendingTicketDigest: String? = nil
+    var activeReplicaOnly: Bool? = nil
     /// Set only on a verified server response retiring this signer.
     var retired: Bool? = nil
 
@@ -219,6 +220,17 @@ public actor HostedJournalClient {
         catch { throw HostedJournalError.sanitized(error) }
     }
 
+    /// Distinguish a server-confirmed retired grant from a signer disabled
+    /// locally before a revoke acknowledgement. Checking this state requires
+    /// current Apple Account proof but never calls the hosted service.
+    public func localIdentityRetired() async throws -> Bool {
+        try await exclusive {
+            guard let device = try await storedIdentity() else { return false }
+            try await requireOwner(device)
+            return device.retired == true
+        }
+    }
+
     /// The local signer identifier is suitable for binding a product replica
     /// to that exact enrollment. Verify the current Apple Account first.
     public func localDeviceID() async throws -> String? {
@@ -236,7 +248,7 @@ public actor HostedJournalClient {
     /// back into this client. A failed callback leaves the pending identity
     /// available for recovery, without submitting the remote finish.
     public func enroll(
-        ticket: String, confirmed: Bool,
+        ticket: String, confirmed: Bool, activeReplicaOnly: Bool = false,
         beforeFinish: (@Sendable (String) async throws -> Void)? = nil
     ) async throws -> HostedJournalAuthority {
         guard confirmed else { throw HostedJournalError.confirmationRequired }
@@ -247,7 +259,7 @@ public actor HostedJournalClient {
             let ticketDigest = SHA256.hash(data: Data(ticket.utf8)).map { String(format: "%02x", $0) }.joined()
             if let previous {
                 guard previous.status == .pendingEnrollment else { throw HostedJournalError.alreadyEnrolled }
-                guard previous.pendingTicketDigest == ticketDigest else { throw HostedJournalError.enrollmentPending }
+                guard previous.pendingTicketDigest == ticketDigest, (previous.activeReplicaOnly == true) == activeReplicaOnly else { throw HostedJournalError.enrollmentPending }
             }
             let owner = try await tokenProvider.currentOwnerFingerprint()
             guard ICloudRenewalWire.isHexID(owner) else { throw HostedJournalError.accountMismatch }
@@ -257,19 +269,20 @@ public actor HostedJournalClient {
                   (try? P256.Signing.PublicKey(x963Representation: publicKey)) != nil else {
                 throw HostedJournalError.identity(.secureIdentityUnavailable)
             }
-            let start: Started = try decode(try await post(.enrollStart, Start(ticket: ticket, publicKey: publicKey.base64URL)))
+            let start: Started = try decode(try await post(.enrollStart, Start(ticket: ticket, publicKey: publicKey.base64URL, activeReplicaOnly: activeReplicaOnly ? true : nil)))
             guard ICloudRenewalWire.isHexID(start.deviceId), ICloudRenewalWire.isHexID(start.challenge),
                   ICloudRenewalWire.validAPIIdentifier(start.apiToken) else { throw HostedJournalError.invalidResponse }
             // A callback can fence the current Apple account's source before
             // finish verifies its token. Require the ticket's pinned account
             // fingerprint up front for this mode.
-            if beforeFinish != nil || start.appleOwnerFingerprint != nil {
+            if activeReplicaOnly || beforeFinish != nil || start.appleOwnerFingerprint != nil {
                 guard start.appleOwnerFingerprint == owner else { throw HostedJournalError.accountMismatch }
             }
             let window = try window(expiry: start.expiresAt, serverNow: start.serverNow, maximum: 600)
             if let previous, previous.deviceID != start.deviceId { throw HostedJournalError.enrollmentPending }
             var device = HostedJournalIdentity(deviceID: start.deviceId, ownerFingerprint: owner,
-                                               pendingExpiresAt: window.localExpiry, pendingTicketDigest: ticketDigest)
+                                               pendingExpiresAt: window.localExpiry, pendingTicketDigest: ticketDigest,
+                                               activeReplicaOnly: activeReplicaOnly ? true : nil)
             let token = try await tokenProvider.fetchWebToken(apiToken: start.apiToken, expectedOwnerFingerprint: owner)
             guard !token.isEmpty, token.utf16.count <= 8192 else { throw HostedJournalError.identity(.appleAuthorizationRequired) }
             try await requireOwner(device)
@@ -296,6 +309,11 @@ public actor HostedJournalClient {
                                                                                challenge: start.challenge, webToken: token, signature: signature)))
             guard reply.deviceId == device.deviceID, reply.authority.isValid else { throw HostedJournalError.invalidResponse }
             try await requireOwner(device)
+            guard !activeReplicaOnly || reply.authority.state == .active else {
+                // A remote grant might exist despite an unexpected reply.
+                // Keep the pending signer for explicit status/revoke recovery.
+                throw HostedJournalError.nativeAccessDisabled
+            }
             device.pendingExpiresAt = nil
             device.pendingTicketDigest = nil
             device.disabled = !reply.authority.nativeAllowed || reply.authority.state == .cancelled
@@ -366,9 +384,15 @@ public actor HostedJournalClient {
             if operation == .authorizeMcp, authority.state != .active || !authority.nativeAllowed || !authority.mcpAllowed {
                 throw HostedJournalError.invalidResponse
             }
+            let retired = !authority.nativeAllowed || authority.state == .cancelled
+            if device.activeReplicaOnly == true, authority.state != .active, !retired {
+                // A lost or unexpected enrollment finish cannot promote an
+                // active-only signer through a non-active status response.
+                guard device.pendingExpiresAt != nil, operation == .status else { throw HostedJournalError.nativeAccessDisabled }
+                return result
+            }
             device.pendingExpiresAt = nil
             device.pendingTicketDigest = nil
-            let retired = !authority.nativeAllowed || authority.state == .cancelled
             device.disabled = device.disabled || retired
             if retired { device.retired = true }
             try await store.save(device)
@@ -487,7 +511,7 @@ public actor HostedJournalClient {
         }
     }
 
-    private struct Start: Encodable { let ticket: String; let publicKey: String }
+    private struct Start: Encodable { let ticket: String; let publicKey: String; let activeReplicaOnly: Bool? }
     private struct Started: Decodable {
         let deviceId: String; let challenge: String; let expiresAt: Date; let serverNow: Date; let apiToken: String
         let appleOwnerFingerprint: String?

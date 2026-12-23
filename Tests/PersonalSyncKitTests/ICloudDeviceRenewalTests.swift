@@ -1161,6 +1161,49 @@ struct HostedJournalClientTests {
         try #require(JSONSerialization.jsonObject(with: call.body) as? [String: Any])
     }
 
+    @Test("An active-only replica requests a server-side enrollment fence and verifies the active receipt")
+    func activeReplicaEnrollment() async throws {
+        let transport = HostedTransportFixture([pinnedStart(fixtureOwnerFingerprint), finish(state: "active")])
+        let store = HostedIdentityFixture()
+        let subject = client(transport: transport, token: RenewalTokenFixture(["fixture-web-token"]),
+                             signing: RenewalIdentityFixture(), store: store)
+        let authority = try await subject.enroll(ticket: ticket, confirmed: true, activeReplicaOnly: true)
+        #expect(authority.state == .active)
+        let first = try #require(await transport.calls.first)
+        #expect(try body(first)["activeReplicaOnly"] as? Bool == true)
+        #expect(try await subject.localIdentityStatus() == .enrolled)
+    }
+
+    @Test("Active-only enrollment requires the pinned Apple owner and preserves an unexpected staging signer")
+    func activeReplicaEnrollmentFailsClosed() async throws {
+        let unpinned = HostedTransportFixture([start])
+        let subject = client(transport: unpinned, token: RenewalTokenFixture(["fixture-web-token"]),
+                             signing: RenewalIdentityFixture(), store: HostedIdentityFixture())
+        await #expect(throws: HostedJournalError.accountMismatch) {
+            _ = try await subject.enroll(ticket: ticket, confirmed: true, activeReplicaOnly: true)
+        }
+        #expect(await unpinned.calls.map(\.endpoint) == [.enrollStart])
+
+        let staging = HostedTransportFixture([pinnedStart(fixtureOwnerFingerprint), finish(), challenge,
+            .init(.status, authority(state: "staging")), challenge, .init(.status, authority(state: "frozen")), challenge, .init(.status, authority())])
+        let retained = HostedIdentityFixture()
+        let second = client(transport: staging, token: RenewalTokenFixture(["fixture-web-token"]),
+                            signing: RenewalIdentityFixture(), store: retained)
+        await #expect(throws: HostedJournalError.nativeAccessDisabled) {
+            _ = try await second.enroll(ticket: ticket, confirmed: true, activeReplicaOnly: true)
+        }
+        #expect(await retained.load()?.status == .pendingEnrollment)
+        #expect(try await second.authority().state == .staging)
+        #expect(await retained.load()?.status == .pendingEnrollment)
+        await #expect(throws: HostedJournalError.enrollmentPending) {
+            _ = try await second.request(.semantic, payload: Data("{}".utf8), confirmed: true)
+        }
+        #expect(try await second.authority().state == .frozen)
+        #expect(await retained.load()?.status == .pendingEnrollment)
+        #expect(try await second.authority().state == .active)
+        #expect(await retained.load()?.status == .enrolled)
+    }
+
     @Test("Explicit hosted enrollment has a distinct signature domain and never persists the Apple token")
     func enrollment() async throws {
         let transport = HostedTransportFixture([start, finish()])
@@ -1171,6 +1214,8 @@ struct HostedJournalClientTests {
         await #expect(throws: HostedJournalError.confirmationRequired) { _ = try await subject.enroll(ticket: ticket, confirmed: false) }
         #expect(await transport.calls.isEmpty)
         let authority = try await subject.enroll(ticket: ticket, confirmed: true)
+        let defaultStart = try #require(await transport.calls.first)
+        #expect(try body(defaultStart)["activeReplicaOnly"] == nil)
         #expect(authority.state == .staging)
         #expect(authority.epoch == epoch)
         #expect(try await subject.localIdentityStatus() == .enrolled)
@@ -1325,10 +1370,29 @@ struct HostedJournalClientTests {
         await #expect(throws: HostedJournalError.confirmationRequired) { _ = try await subject.request(.revoke, payload: payload) }
         await #expect(throws: HostedJournalError.networkUnavailable) { _ = try await subject.request(.revoke, payload: payload, confirmed: true) }
         #expect(await store.load()?.disabled == true)
+        #expect(try await !subject.localIdentityRetired())
         await #expect(throws: HostedJournalError.nativeAccessDisabled) { _ = try await subject.request(.commit, payload: Data("{}".utf8)) }
         #expect(await transport.calls.count == 2)
         _ = try await subject.request(.revoke, payload: payload, confirmed: true)
         #expect(try await subject.localIdentityStatus() == .disabled)
+        #expect(try await subject.localIdentityRetired())
+    }
+
+    @Test("Only verified status challenge retirement can retire an invalid signer")
+    func retiredIdentityProof() async throws {
+        let invalid = HostedJournalError.server(code: "invalid_device", status: 403)
+        let store = HostedIdentityFixture(enrolled)
+        let token = RenewalTokenFixture([])
+        let transport = HostedTransportFixture([challenge, .init(.status, error: invalid), .init(.challenge, error: invalid)])
+        let subject = client(transport: transport, token: token, store: store)
+        #expect(try await !subject.localIdentityRetired())
+        await #expect(throws: invalid) { _ = try await subject.authority() }
+        #expect(try await !subject.localIdentityRetired())
+        await #expect(throws: invalid) { _ = try await subject.authority() }
+        #expect(try await subject.localIdentityRetired())
+        await token.switchOwner(String(repeating: "e", count: 64))
+        await #expect(throws: HostedJournalError.accountMismatch) { _ = try await subject.localIdentityRetired() }
+        #expect(await transport.calls.count == 3)
     }
 
     @Test("Cancelled setup may clear only verified retired credentials")
