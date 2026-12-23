@@ -58,6 +58,10 @@ describe("legacy Anchor authority fence",()=>{
     const journal={domain:"journal",deviceId:"fixture",mutations:[{id:"journal-1",idempotencyKey:"journal-create",operation:"upsert",baseVersion:0,
       occurredAt:now,record:{body:"Other domain retained",occurredOn:now}}]};
     expect((await local(e,"/v1/sync/push",journal)).status).toBe(200);
+    const legacyActionKey="legacy-anchor-session-action";
+    const legacyAction={idempotencyKey:legacyActionKey,deviceId:"fixture",originalInstruction:"Synthetic session",
+      input:{title:"Synthetic focus",startedAt:"2026-08-21T09:00:00Z",endedAt:"2026-08-21T09:30:00Z",durationSeconds:1800,interruptionCount:0}};
+    expect((await local(e,"/v1/domains/anchor/actions/record_session",legacyAction)).status).toBe(200);
     const args={intentId:"2".repeat(64),subjectFingerprint:await subjectFingerprint()};
     expect(await fence.reserve({...args,authorization:bearer})).toEqual({intentId:args.intentId});
     expect((await rpc(e,"anchor_get_record",{recordType:"goal",id})).status).toBe(200);
@@ -85,6 +89,12 @@ describe("legacy Anchor authority fence",()=>{
     const journalAfter={...journal,mutations:[{...journal.mutations[0]!,id:"journal-2",idempotencyKey:"journal-after-fence"}]};
     expect((await local(e,"/v1/sync/push",journalAfter)).status).toBe(200);
     expect((await local(e,"/v1/sync/pull?domain=journal&cursor=0")).status).toBe(200);
+    const crossSync=await local(e,"/v1/sync/push",{...journal,mutations:[{...journal.mutations[0]!,id:"journal-reused",idempotencyKey:legacyActionKey}]});
+    expect(crossSync.status).toBe(409);
+    expect(await crossSync.json()).toMatchObject({error:{code:"idempotency_key_reused"}});
+    const crossAction=await local(e,"/v1/domains/journal/actions/add_entry",{...legacyAction,input:{body:"Other domain",occurredOn:now}});
+    expect(crossAction.status).toBe(409);
+    expect(await crossAction.json()).toMatchObject({error:{code:"idempotency_key_reused"}});
     expect((await rpc(other,"anchor_get_record",{recordType:"goal",id:otherId})).status).toBe(200);
     expect((await getToday(e,"legacy-owner")).summaries.some(value=>value.domain==="anchor")).toBe(false);
     expect((await getToday(e,"other-owner")).summaries.some(value=>value.domain==="anchor")).toBe(true);

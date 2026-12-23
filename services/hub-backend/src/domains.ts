@@ -48,6 +48,7 @@ interface SummaryRow {
 }
 
 interface ActionRow {
+  domain: Domain;
   id: string;
   status: string;
   completed_at: string | null;
@@ -131,7 +132,7 @@ async function executeActionCore(env:Env,userId:string,domain:Domain,action:stri
   }
   const request = requireObject(body);
   const idempotencyKey = requireString(request.idempotencyKey, "idempotencyKey", 200);
-  const existingAction = await findAction(env, userId, idempotencyKey);
+  const existingAction = await findAction(env, userId, domain, idempotencyKey);
   if (existingAction) {
     return {
       actionId: existingAction.id,
@@ -179,7 +180,7 @@ async function executeActionCore(env:Env,userId:string,domain:Domain,action:stri
     throw new HttpError(409, "conflict", "the action targeted an existing record", applied.result);
   }
   if (applied.result.status === "duplicate") {
-    const acceptedAction = await findAction(env, userId, idempotencyKey);
+    const acceptedAction = await findAction(env, userId, domain, idempotencyKey);
     if (!acceptedAction) {
       throw new HttpError(
         409,
@@ -389,13 +390,18 @@ function summaryFromRow(domain: Domain, row: SummaryRow | null) {
 async function findAction(
   env: Env,
   userId: string,
+  domain: Domain,
   idempotencyKey: string,
 ): Promise<ActionRow | null> {
-  return env.DB.prepare(
-    "SELECT id, status, completed_at FROM pace_actions WHERE user_id = ?1 AND idempotency_key = ?2",
+  const action = await env.DB.prepare(
+    "SELECT domain, id, status, completed_at FROM pace_actions WHERE user_id = ?1 AND idempotency_key = ?2",
   )
     .bind(userId, idempotencyKey)
     .first<ActionRow>();
+  if (action && action.domain !== domain) {
+    throw new HttpError(409, "idempotency_key_reused", "the idempotency key belongs to another domain");
+  }
+  return action;
 }
 
 async function recordFailedAction(

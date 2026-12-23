@@ -30,6 +30,7 @@ interface StoredRecordRow {
 }
 
 interface DuplicateRow {
+  domain: Domain;
   record_id: string;
   result_version: number;
   cursor: number;
@@ -83,7 +84,7 @@ export async function applyMutation(
 async function applyMutationCore(
   env:Env,userId:string,domain:Domain,deviceId:string,mutation:Mutation,audit?:ActionAudit,
 ):Promise<AppliedMutation>{
-  const duplicate = await findDuplicate(env, userId, mutation.idempotencyKey);
+  const duplicate = await findDuplicate(env, userId, domain, mutation.idempotencyKey);
   if (duplicate) {
     return {
       result: duplicateResult(mutation, duplicate),
@@ -238,7 +239,7 @@ async function applyMutationCore(
       };
     }
   } catch (error) {
-    const accepted = await findDuplicate(env, userId, mutation.idempotencyKey);
+    const accepted = await findDuplicate(env, userId, domain, mutation.idempotencyKey);
     if (accepted) {
       return {
         result: duplicateResult(mutation, accepted),
@@ -357,16 +358,21 @@ async function getStoredRecord(
 async function findDuplicate(
   env: Env,
   userId: string,
+  domain: Domain,
   idempotencyKey: string,
 ): Promise<DuplicateRow | null> {
-  return env.DB.prepare(
-    `SELECT i.record_id, i.result_version, c.cursor
+  const duplicate = await env.DB.prepare(
+    `SELECT i.domain, i.record_id, i.result_version, c.cursor
      FROM idempotency_keys i
      JOIN sync_changes c ON c.change_id = i.change_id
      WHERE i.user_id = ?1 AND i.idempotency_key = ?2`,
   )
     .bind(userId, idempotencyKey)
     .first<DuplicateRow>();
+  if (duplicate && duplicate.domain !== domain) {
+    throw new HttpError(409, "idempotency_key_reused", "the idempotency key belongs to another domain");
+  }
+  return duplicate;
 }
 
 function duplicateResult(mutation: Mutation, duplicate: DuplicateRow): AppliedChange {
