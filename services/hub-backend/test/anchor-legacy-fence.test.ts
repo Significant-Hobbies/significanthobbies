@@ -44,6 +44,12 @@ describe("legacy Anchor authority fence",()=>{
     await expect(new LegacyAnchorFence(b).reserve({authorization:bearer,intentId,subjectFingerprint:fingerprint})).rejects.toMatchObject({code:"conflict"});
     expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM anchor_legacy_hosted_fences").first("count")).toBe(0);
     await expect(fence.commit({intentId,subjectFingerprint:"f".repeat(64)})).rejects.toMatchObject({code:"account_mismatch"});
+    await expect(fence.discard({intentId,subjectFingerprint:"f".repeat(64)})).rejects.toMatchObject({code:"conflict"});
+    expect(await fence.discard({intentId,subjectFingerprint:fingerprint})).toEqual({discarded:true});
+    await expect(fence.commit({intentId,subjectFingerprint:fingerprint})).rejects.toMatchObject({code:"conflict"});
+    const late={intentId:"a".repeat(64),subjectFingerprint:fingerprint};
+    expect(await fence.discard(late)).toEqual({discarded:true});
+    await expect(fence.reserve({...late,authorization:bearer})).rejects.toMatchObject({code:"account_mismatch"});
   });
 
   it("drains old mutation leases and permanently fences exact legacy Anchor writes and reads without changing other domains or tenants",async()=>{
@@ -74,6 +80,7 @@ describe("legacy Anchor authority fence",()=>{
     finally{release();await pending;}
     expect(await fence.commit(args)).toEqual({fenced:true});
     expect(await fence.commit(args)).toEqual({fenced:true});
+    await expect(fence.discard(args)).rejects.toMatchObject({code:"conflict"});
     for(const path of ["/v1/sync/pull?domain=anchor&cursor=0","/v1/domains/anchor/records","/v1/domains/anchor/summary","/v1/domains/anchor/actions"]) {
       const result=await local(e,path);expect(result.status).toBe(409);expect(await result.json()).toMatchObject({error:{code:"hosted_authority_selected"}});
     }

@@ -8,6 +8,12 @@ CREATE TABLE anchor_legacy_hosted_intents (
   state TEXT NOT NULL CHECK (state IN ('reserved','fenced','cancelled')),
   created_at INTEGER NOT NULL
 );
+-- An unstarted/expired companion ticket cannot be reserved by a late RPC.
+CREATE TABLE anchor_legacy_hosted_discarded (
+  intent_id TEXT NOT NULL,
+  subject_fingerprint TEXT NOT NULL,
+  PRIMARY KEY (intent_id, subject_fingerprint)
+);
 CREATE TABLE anchor_legacy_hosted_fences (
   user_id TEXT PRIMARY KEY,
   intent_id TEXT NOT NULL UNIQUE REFERENCES anchor_legacy_hosted_intents(intent_id),

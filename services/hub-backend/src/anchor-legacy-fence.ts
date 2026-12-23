@@ -56,8 +56,9 @@ export class LegacyAnchorFence {
     if(await subjectFingerprint(args.authorization)!==args.subjectFingerprint)
       throw new HttpError(403,"account_mismatch","the legacy Anchor account could not be verified");
     await this.env.DB.prepare(`INSERT INTO anchor_legacy_hosted_intents(intent_id,user_id,subject_fingerprint,state,created_at)
-      VALUES(?,?,?,'reserved',?) ON CONFLICT(intent_id) DO NOTHING`)
-      .bind(args.intentId,user.id,args.subjectFingerprint,Date.now()).run();
+      SELECT ?,?,?,'reserved',? WHERE NOT EXISTS(SELECT 1 FROM anchor_legacy_hosted_discarded WHERE intent_id=? AND subject_fingerprint=?)
+      ON CONFLICT(intent_id) DO NOTHING`)
+      .bind(args.intentId,user.id,args.subjectFingerprint,Date.now(),args.intentId,args.subjectFingerprint).run();
     const row=await this.verifiedIntent(args);
     if(row.user_id!==user.id||row.state==="cancelled")throw conflict();
     return {intentId:args.intentId};
@@ -87,6 +88,26 @@ export class LegacyAnchorFence {
       throw conflict();
     }
     return {fenced:true as const};
+  }
+
+  /** A discarded enrollment ticket never selected authority. Record even a
+   * not-yet-arrived reservation so delayed requests cannot recreate it. A
+   * committed fence can only be released by the separate verified abort. */
+  async discard(raw:unknown) {
+    const args=input(raw,false),db=this.env.DB;
+    await db.batch([
+      db.prepare(`INSERT INTO anchor_legacy_hosted_discarded(intent_id,subject_fingerprint)
+        SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM anchor_legacy_hosted_intents WHERE intent_id=? AND
+          (subject_fingerprint!=? OR state='fenced')) ON CONFLICT(intent_id,subject_fingerprint) DO NOTHING`)
+        .bind(args.intentId,args.subjectFingerprint,args.intentId,args.subjectFingerprint),
+      db.prepare(`UPDATE anchor_legacy_hosted_intents SET state='cancelled' WHERE intent_id=? AND subject_fingerprint=? AND state='reserved'
+        AND EXISTS(SELECT 1 FROM anchor_legacy_hosted_discarded d WHERE d.intent_id=anchor_legacy_hosted_intents.intent_id
+          AND d.subject_fingerprint=anchor_legacy_hosted_intents.subject_fingerprint)`).bind(args.intentId,args.subjectFingerprint),
+    ]);
+    const receipt=await db.prepare(`SELECT 1 FROM anchor_legacy_hosted_discarded WHERE intent_id=? AND subject_fingerprint=?`)
+      .bind(args.intentId,args.subjectFingerprint).first();
+    if(!receipt)throw conflict();
+    return {discarded:true as const};
   }
 
   /** Called only by the trusted companion after its product service confirms
@@ -121,4 +142,5 @@ export class AnchorLegacyFenceEntrypoint extends WorkerEntrypoint<Env> {
   reserve(raw:unknown){return result(()=>new LegacyAnchorFence(this.env).reserve(raw));}
   commit(raw:unknown){return result(()=>new LegacyAnchorFence(this.env).commit(raw));}
   abort(raw:unknown){return result(()=>new LegacyAnchorFence(this.env).abort(raw));}
+  discard(raw:unknown){return result(()=>new LegacyAnchorFence(this.env).discard(raw));}
 }
