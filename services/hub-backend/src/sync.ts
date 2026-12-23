@@ -1,3 +1,4 @@
+import { requireLegacyAnchorAvailable, withLegacyAnchorWrite } from "./anchor-legacy-guard";
 import {
   AppliedChange,
   ConflictChange,
@@ -57,19 +58,15 @@ export async function pushMutations(
   userId: string,
   request: PushRequest,
 ): Promise<PushResult[]> {
-  await registerDevice(env, userId, request.deviceId);
-  const results: PushResult[] = [];
-  for (const mutation of request.mutations) {
-    const applied = await applyMutation(
-      env,
-      userId,
-      request.domain,
-      request.deviceId,
-      mutation,
-    );
-    results.push(applied.result);
-  }
-  return results;
+  return withLegacyAnchorWrite(env,userId,request.domain,async()=>{
+    await registerDevice(env,userId,request.deviceId);
+    const results:PushResult[]=[];
+    for(const mutation of request.mutations) {
+      const applied=await applyMutationCore(env,userId,request.domain,request.deviceId,mutation);
+      results.push(applied.result);
+    }
+    return results;
+  });
 }
 
 export async function applyMutation(
@@ -80,6 +77,12 @@ export async function applyMutation(
   mutation: Mutation,
   audit?: ActionAudit,
 ): Promise<AppliedMutation> {
+  return withLegacyAnchorWrite(env,userId,domain,()=>applyMutationCore(env,userId,domain,deviceId,mutation,audit));
+}
+
+async function applyMutationCore(
+  env:Env,userId:string,domain:Domain,deviceId:string,mutation:Mutation,audit?:ActionAudit,
+):Promise<AppliedMutation>{
   const duplicate = await findDuplicate(env, userId, mutation.idempotencyKey);
   if (duplicate) {
     return {
@@ -274,6 +277,7 @@ export async function pullChanges(
   domain: Domain,
   cursor: number,
 ): Promise<{ changes: unknown[]; cursor: number; hasMore: boolean }> {
+  await requireLegacyAnchorAvailable(env,userId,domain);
   const result = await env.DB.prepare(
     `SELECT cursor, change_id AS changeId, domain, record_id AS id, operation,
             version, occurred_at AS occurredAt, recorded_at AS recordedAt,
@@ -296,6 +300,7 @@ export async function pullChanges(
       originDeviceId: string;
       payloadJson: string;
     }>();
+  await requireLegacyAnchorAvailable(env,userId,domain);
   const hasMore = result.results.length > 500;
   const page = result.results.slice(0, 500).map(({ payloadJson, ...row }) => ({
     ...row,
@@ -314,7 +319,10 @@ export async function getRecord(
   domain: Domain,
   id: string,
 ): Promise<StoredRecordRow | null> {
-  return getStoredRecord(env, TABLES[domain], userId, id);
+  await requireLegacyAnchorAvailable(env,userId,domain);
+  const row=await getStoredRecord(env,TABLES[domain],userId,id);
+  await requireLegacyAnchorAvailable(env,userId,domain);
+  return row;
 }
 
 export function tableForDomain(domain: Domain): string {

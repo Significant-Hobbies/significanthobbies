@@ -1,3 +1,5 @@
+export { AnchorLegacyFenceEntrypoint } from "./anchor-legacy-fence";
+import { requireLegacyAnchorAvailable } from "./anchor-legacy-guard";
 import { authenticate, ensureUser } from "./auth";
 import { forwardCalorie, getCalorieRecords, getCalorieToday } from "./calorie";
 import { HttpError, isDomain, parsePushRequest, requireInteger, requireString } from "./contracts";
@@ -129,6 +131,7 @@ async function route(request: Request, env: Env, timing?: StageTiming): Promise<
       throw new HttpError(404, "not_found", "Calorie endpoint was not found");
     }
     if (!isDomain(domain)) throw new HttpError(404, "unknown_domain", "domain was not found");
+    await requireLegacyAnchorAvailable(env,user.id,domain);
     if (domain === "live") {
       if (resource === "summary" && request.method === "GET") {
         return json(await getLiveSummary(request, env, user));

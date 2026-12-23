@@ -1,3 +1,4 @@
+import { requireLegacyAnchorAvailable } from "./anchor-legacy-guard";
 import { optionalFetcher, ensureUser } from "./auth";
 import { AuthenticatedUser, HttpError, requireObject, requireString } from "./contracts";
 import { json, readJson } from "./http";
@@ -62,6 +63,7 @@ export async function handleProductMcp(request: Request, env: Env, product: Prod
   }
   let user = await authenticateProductMcp(request, env, product.id, product.audience);
   await ensureUser(env, user);
+  await requireLegacyAnchorAvailable(env,user.id,product.id);
   const result = (value: unknown) => json({ jsonrpc: "2.0", id: body.id ?? null, result: value });
   if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
   if (body.method === "initialize") return result({
@@ -87,6 +89,7 @@ export async function handleProductMcp(request: Request, env: Env, product: Prod
   }
   try {
     const value = await tool.call(requireObject(params.arguments ?? {}, "arguments"), env, user);
+    await requireLegacyAnchorAvailable(env,user.id,product.id);
     return result({ content: [{ type: "text", text: JSON.stringify(value) }], structuredContent: value, isError: false });
   } catch (error) {
     if (!(error instanceof HttpError)) throw error;

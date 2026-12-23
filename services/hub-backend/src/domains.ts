@@ -1,3 +1,4 @@
+import { isLegacyAnchorFenced, requireLegacyAnchorAvailable, withLegacyAnchorWrite } from "./anchor-legacy-guard";
 import {
   Domain,
   DOMAINS,
@@ -71,6 +72,7 @@ export function getAvailableActions(domain: Domain): readonly string[] {
 }
 
 export async function getDomainSummary(env: Env, userId: string, domain: Domain) {
+  await requireLegacyAnchorAvailable(env,userId,domain);
   const table = tableForDomain(domain);
   const row = await env.DB.prepare(
     `SELECT
@@ -84,11 +86,14 @@ export async function getDomainSummary(env: Env, userId: string, domain: Domain)
   )
     .bind(userId)
     .first<SummaryRow>();
+  await requireLegacyAnchorAvailable(env,userId,domain);
   return summaryFromRow(domain, row);
 }
 
 export async function getToday(env: Env, userId: string) {
-  const statements = PLATFORM_SUMMARY_DOMAINS.map((domain) => {
+  const fenced=await isLegacyAnchorFenced(env,userId).catch(()=>true);
+  const domains=PLATFORM_SUMMARY_DOMAINS.filter(domain=>!fenced||domain!=="anchor");
+  const statements = domains.map((domain) => {
     const table = tableForDomain(domain);
     return env.DB.prepare(
       `SELECT
@@ -102,12 +107,12 @@ export async function getToday(env: Env, userId: string) {
     ).bind(userId);
   });
   const rows = await env.DB.batch<SummaryRow>(statements);
+  const excludeAnchor=fenced||await isLegacyAnchorFenced(env,userId).catch(()=>true);
   return {
     generatedAt: new Date().toISOString(),
     source: "personal-platform",
-    summaries: PLATFORM_SUMMARY_DOMAINS.map((domain, index) =>
-      summaryFromRow(domain, rows[index]?.results[0] ?? null),
-    ),
+    summaries:domains.flatMap((domain,index)=>excludeAnchor&&domain==="anchor"?[]:
+      [summaryFromRow(domain,rows[index]?.results[0]??null)]),
   };
 }
 
@@ -118,6 +123,9 @@ export async function executeAction(
   action: string,
   body: unknown,
 ) {
+  return withLegacyAnchorWrite(env,userId,domain,()=>executeActionCore(env,userId,domain,action,body));
+}
+async function executeActionCore(env:Env,userId:string,domain:Domain,action:string,body:unknown) {
   if (!ACTIONS[domain].includes(action)) {
     throw new HttpError(404, "unknown_action", `${domain}.${action} is not available`);
   }
@@ -205,6 +213,9 @@ export async function undoAction(env: Env, userId: string, actionId: string) {
     .bind(userId, actionId)
     .first<AuditRow>();
   if (!action) throw new HttpError(404, "action_not_found", "action was not found");
+  return withLegacyAnchorWrite(env,userId,action.domain,()=>undoActionCore(env,userId,actionId,action));
+}
+async function undoActionCore(env:Env,userId:string,actionId:string,action:AuditRow) {
   if (action.undone_at) {
     return { actionId, status: "undone", undoneAt: action.undone_at, duplicate: true };
   }
@@ -254,11 +265,14 @@ export async function getActivity(env: Env, userId: string) {
   const rows = await env.DB.prepare(
     `SELECT id, domain, tool_name, original_instruction, status, created_at,
             completed_at, before_json, after_json, undo_payload, undone_at
-     FROM pace_actions WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 100`,
+     FROM pace_actions WHERE user_id = ?1 AND (domain!='anchor' OR NOT EXISTS(
+       SELECT 1 FROM anchor_legacy_hosted_fences f WHERE f.user_id=pace_actions.user_id))
+     ORDER BY created_at DESC LIMIT 100`,
   )
     .bind(userId)
     .all<AuditRow>();
-  return rows.results.map((row) => ({
+  const excludeAnchor=await isLegacyAnchorFenced(env,userId).catch(()=>true);
+  return rows.results.filter(row=>!excludeAnchor||row.domain!=="anchor").map((row) => ({
     id: row.id,
     domain: row.domain,
     toolName: row.tool_name,
