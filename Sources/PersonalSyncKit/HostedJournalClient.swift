@@ -373,15 +373,15 @@ public actor HostedJournalClient {
             if operation == .authorizeMcp, authority.state != .active || !authority.nativeAllowed || !authority.mcpAllowed {
                 throw HostedJournalError.invalidResponse
             }
-            if device.activeReplicaOnly == true, authority.state == .staging, authority.nativeAllowed {
+            let retired = !authority.nativeAllowed || authority.state == .cancelled
+            if device.activeReplicaOnly == true, authority.state != .active, !retired {
                 // A lost or unexpected enrollment finish cannot promote an
-                // active-only signer through status while staging persists.
+                // active-only signer through a non-active status response.
                 guard device.pendingExpiresAt != nil, operation == .status else { throw HostedJournalError.nativeAccessDisabled }
                 return result
             }
             device.pendingExpiresAt = nil
             device.pendingTicketDigest = nil
-            let retired = !authority.nativeAllowed || authority.state == .cancelled
             device.disabled = device.disabled || retired
             if retired { device.retired = true }
             try await store.save(device)

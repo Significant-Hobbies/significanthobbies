@@ -1185,7 +1185,7 @@ struct HostedJournalClientTests {
         #expect(await unpinned.calls.map(\.endpoint) == [.enrollStart])
 
         let staging = HostedTransportFixture([pinnedStart(fixtureOwnerFingerprint), finish(), challenge,
-            .init(.status, authority(state: "staging")), challenge, .init(.status, authority())])
+            .init(.status, authority(state: "staging")), challenge, .init(.status, authority(state: "frozen")), challenge, .init(.status, authority())])
         let retained = HostedIdentityFixture()
         let second = client(transport: staging, token: RenewalTokenFixture(["fixture-web-token"]),
                             signing: RenewalIdentityFixture(), store: retained)
@@ -1198,6 +1198,8 @@ struct HostedJournalClientTests {
         await #expect(throws: HostedJournalError.enrollmentPending) {
             _ = try await second.request(.semantic, payload: Data("{}".utf8), confirmed: true)
         }
+        #expect(try await second.authority().state == .frozen)
+        #expect(await retained.load()?.status == .pendingEnrollment)
         #expect(try await second.authority().state == .active)
         #expect(await retained.load()?.status == .enrolled)
     }
