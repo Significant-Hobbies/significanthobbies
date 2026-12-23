@@ -95,6 +95,7 @@ struct HostedJournalIdentity: Codable, Equatable, Sendable {
     var pendingExpiresAt: Date?
     var disabled = false
     var pendingTicketDigest: String? = nil
+    var activeReplicaOnly: Bool? = nil
     /// Set only on a verified server response retiring this signer.
     var retired: Bool? = nil
 
@@ -247,7 +248,7 @@ public actor HostedJournalClient {
             let ticketDigest = SHA256.hash(data: Data(ticket.utf8)).map { String(format: "%02x", $0) }.joined()
             if let previous {
                 guard previous.status == .pendingEnrollment else { throw HostedJournalError.alreadyEnrolled }
-                guard previous.pendingTicketDigest == ticketDigest else { throw HostedJournalError.enrollmentPending }
+                guard previous.pendingTicketDigest == ticketDigest, (previous.activeReplicaOnly == true) == activeReplicaOnly else { throw HostedJournalError.enrollmentPending }
             }
             let owner = try await tokenProvider.currentOwnerFingerprint()
             guard ICloudRenewalWire.isHexID(owner) else { throw HostedJournalError.accountMismatch }
@@ -269,7 +270,8 @@ public actor HostedJournalClient {
             let window = try window(expiry: start.expiresAt, serverNow: start.serverNow, maximum: 600)
             if let previous, previous.deviceID != start.deviceId { throw HostedJournalError.enrollmentPending }
             var device = HostedJournalIdentity(deviceID: start.deviceId, ownerFingerprint: owner,
-                                               pendingExpiresAt: window.localExpiry, pendingTicketDigest: ticketDigest)
+                                               pendingExpiresAt: window.localExpiry, pendingTicketDigest: ticketDigest,
+                                               activeReplicaOnly: activeReplicaOnly ? true : nil)
             let token = try await tokenProvider.fetchWebToken(apiToken: start.apiToken, expectedOwnerFingerprint: owner)
             guard !token.isEmpty, token.utf16.count <= 8192 else { throw HostedJournalError.identity(.appleAuthorizationRequired) }
             try await requireOwner(device)
@@ -370,6 +372,12 @@ public actor HostedJournalClient {
             }
             if operation == .authorizeMcp, authority.state != .active || !authority.nativeAllowed || !authority.mcpAllowed {
                 throw HostedJournalError.invalidResponse
+            }
+            if device.activeReplicaOnly == true, authority.state == .staging, authority.nativeAllowed {
+                // A lost or unexpected enrollment finish cannot promote an
+                // active-only signer through status while staging persists.
+                guard device.pendingExpiresAt != nil, operation == .status else { throw HostedJournalError.nativeAccessDisabled }
+                return result
             }
             device.pendingExpiresAt = nil
             device.pendingTicketDigest = nil
