@@ -1370,10 +1370,29 @@ struct HostedJournalClientTests {
         await #expect(throws: HostedJournalError.confirmationRequired) { _ = try await subject.request(.revoke, payload: payload) }
         await #expect(throws: HostedJournalError.networkUnavailable) { _ = try await subject.request(.revoke, payload: payload, confirmed: true) }
         #expect(await store.load()?.disabled == true)
+        #expect(try await !subject.localIdentityRetired())
         await #expect(throws: HostedJournalError.nativeAccessDisabled) { _ = try await subject.request(.commit, payload: Data("{}".utf8)) }
         #expect(await transport.calls.count == 2)
         _ = try await subject.request(.revoke, payload: payload, confirmed: true)
         #expect(try await subject.localIdentityStatus() == .disabled)
+        #expect(try await subject.localIdentityRetired())
+    }
+
+    @Test("Only verified status challenge retirement can retire an invalid signer")
+    func retiredIdentityProof() async throws {
+        let invalid = HostedJournalError.server(code: "invalid_device", status: 403)
+        let store = HostedIdentityFixture(enrolled)
+        let token = RenewalTokenFixture([])
+        let transport = HostedTransportFixture([challenge, .init(.status, error: invalid), .init(.challenge, error: invalid)])
+        let subject = client(transport: transport, token: token, store: store)
+        #expect(try await !subject.localIdentityRetired())
+        await #expect(throws: invalid) { _ = try await subject.authority() }
+        #expect(try await !subject.localIdentityRetired())
+        await #expect(throws: invalid) { _ = try await subject.authority() }
+        #expect(try await subject.localIdentityRetired())
+        await token.switchOwner(String(repeating: "e", count: 64))
+        await #expect(throws: HostedJournalError.accountMismatch) { _ = try await subject.localIdentityRetired() }
+        #expect(await transport.calls.count == 3)
     }
 
     @Test("Cancelled setup may clear only verified retired credentials")

@@ -220,6 +220,17 @@ public actor HostedJournalClient {
         catch { throw HostedJournalError.sanitized(error) }
     }
 
+    /// Distinguish a server-confirmed retired grant from a signer disabled
+    /// locally before a revoke acknowledgement. Checking this state never
+    /// proves a different Apple owner's grant or makes a network request.
+    public func localIdentityRetired() async throws -> Bool {
+        try await exclusive {
+            guard let device = try await storedIdentity() else { return false }
+            try await requireOwner(device)
+            return device.retired == true
+        }
+    }
+
     /// The local signer identifier is suitable for binding a product replica
     /// to that exact enrollment. Verify the current Apple Account first.
     public func localDeviceID() async throws -> String? {
