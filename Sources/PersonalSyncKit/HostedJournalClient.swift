@@ -221,8 +221,8 @@ public actor HostedJournalClient {
     }
 
     /// Distinguish a server-confirmed retired grant from a signer disabled
-    /// locally before a revoke acknowledgement. Checking this state never
-    /// proves a different Apple owner's grant or makes a network request.
+    /// locally before a revoke acknowledgement. Checking this state requires
+    /// current Apple Account proof but never calls the hosted service.
     public func localIdentityRetired() async throws -> Bool {
         try await exclusive {
             guard let device = try await storedIdentity() else { return false }
