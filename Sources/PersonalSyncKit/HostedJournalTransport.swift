@@ -1,4 +1,4 @@
-#if os(iOS) || os(macOS)
+#if os(iOS) || os(macOS) || os(watchOS)
 import Foundation
 
 /// No cookies, caches, credential forwarding, or redirects. The only
